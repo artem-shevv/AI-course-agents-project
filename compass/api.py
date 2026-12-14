@@ -18,6 +18,7 @@ from litestar.response import File, Response, ServerSentEvent, ServerSentEventMe
 from litestar.static_files import create_static_files_router
 from pydantic import BaseModel, Field
 
+from .addresses import index_addresses
 from .agent import ask_agent, model_for
 from .catalog import Catalog, Encoder, index_snapshot
 from .config import RUN_SECONDS, SESSION_DAYS, Settings
@@ -279,8 +280,11 @@ def create_app(settings: Settings | None = None, *, model=None, encoder=None) ->
 
         async def prepare():
             try:
-                row = await index_snapshot(state.store, state.encoder)
+                row, address_count = await asyncio.gather(
+                    index_snapshot(state.store, state.encoder), index_addresses(state.store),
+                )
                 state.catalog_counts = {k: row[k] for k in ("place_count", "indexed_count")}
+                state.catalog_counts["address_count"] = address_count
                 state.catalog_status = "ready"
             except Exception:
                 LOG.exception("Could not index OpenStreetMap snapshot")

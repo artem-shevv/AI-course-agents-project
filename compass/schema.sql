@@ -57,6 +57,27 @@ CREATE TABLE IF NOT EXISTS places (
 );
 CREATE INDEX IF NOT EXISTS places_by_kind ON places (kind);
 
+CREATE TABLE IF NOT EXISTS addresses (
+    osm_type text NOT NULL,
+    osm_id bigint NOT NULL,
+    street text NOT NULL,
+    housenumber text NOT NULL,
+    street_key text NOT NULL,
+    street_type text NOT NULL,
+    house_key text NOT NULL,
+    lat double precision NOT NULL,
+    lon double precision NOT NULL,
+    priority smallint NOT NULL,
+    PRIMARY KEY (osm_type, osm_id)
+);
+CREATE INDEX IF NOT EXISTS addresses_lookup ON addresses (street_key, house_key, street_type);
+
+CREATE TABLE IF NOT EXISTS address_dataset (
+    singleton boolean PRIMARY KEY CHECK (singleton),
+    fingerprint text NOT NULL,
+    address_count integer NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS dataset (
     singleton boolean PRIMARY KEY CHECK (singleton),
     fingerprint text NOT NULL,

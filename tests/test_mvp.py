@@ -9,6 +9,7 @@ import httpx
 import pytest
 from litestar.testing import AsyncTestClient
 
+from compass.addresses import house_key, nearby_request
 from compass.api import create_app
 from compass.catalog import SOURCE, snapshot
 from compass.config import Settings
@@ -21,6 +22,15 @@ def test_snapshot_keeps_original_name_and_osm_identity():
     assert match["name"] == "Пельмень"
     assert "пельмень" in match["search_text"]
     assert len({row["id"] for row in rows}) == len(rows)
+
+
+def test_plain_nearby_query_preserves_the_full_housenumber():
+    query = nearby_request("Какие заведения рядом с Ворошиловским проспектом, д. 82 / 4?")
+    assert query is not None and query.house == "82/4" and query.kind == "food"
+    assert nearby_request("Ворошиловский проспект, 82/4") == nearby_request("Ворошиловский проспект, 82 / 4")
+    assert nearby_request("Пельмени рядом с Ворошиловским проспектом, 82/4") is None
+    assert house_key("82 корп. 4") == "82к4"
+    assert house_key("82 / 4") != house_key("82 корп. 4")
 
 
 def test_settings_accept_course_env_without_shadowing_it_with_empty_values(monkeypatch):
@@ -83,6 +93,7 @@ async def test_real_adk_stream_context_and_tenant_isolation():
                     await asyncio.sleep(.2)
             assert status["catalog"] == "ready", status
             assert status["indexed_count"] > 500
+            assert status["address_count"] > 90000
 
             transport = httpx.ASGITransport(app=admin.app)
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as a, \
@@ -113,6 +124,36 @@ async def test_real_adk_stream_context_and_tenant_isolation():
                 assert follow_up[2][1]["tool"] == "place_details"
                 assert follow_up[-1][1]["turn"]["places"][0]["id"] == cards[1]["id"]
                 assert len((await a.get(f"{path}/{chat_a}", headers=auth_a)).json()["turns"]) == 2
+
+                nearby = events(await a.post(f"{path}/{chat_a}/ask", headers=auth_a, json={
+                    "question": "Какие заведения рядом с Ворошиловским проспектом, д. 82 / 4?",
+                }))
+                assert [payload["tool"] for kind, payload in nearby if kind == "tool_start"] == ["geocode", "nearby_places"]
+                nearby_turn = nearby[-1][1]["turn"]
+                assert "Ворошиловский проспект, 82/4" in nearby_turn["answer"]
+                assert nearby_turn["usage"] == {"input_tokens": 0, "output_tokens": 0}
+                distances = [place["distance_m"] for place in nearby_turn["places"]]
+                assert len(distances) == 5 and distances == sorted(distances) and distances[-1] <= 1000
+                catalog = admin.app.state.catalog
+                point, = await catalog.geocode("Ворошиловский проспект", "82/4")
+                pharmacy, = await catalog.nearest(point["lat"], point["lon"], "pharmacy")
+                assert pharmacy["distance_m"] >= 0
+                food = await catalog.search("пельмени", mode="lexical", lat=point["lat"], lon=point["lon"], radius_m=1500)
+                assert food and all(place["distance_m"] <= 1500 for place in food)
+
+                missing = events(await a.post(f"{path}/{chat_a}/ask", headers=auth_a, json={
+                    "question": "Ворошиловский проспект, 82/998",
+                }))
+                assert missing[-1][0] == "final"
+                assert "82/998» не найден" in missing[-1][1]["turn"]["answer"]
+                assert missing[-1][1]["turn"]["places"] == []
+
+                repeated = events(await a.post(f"{path}/{chat_a}/ask", headers=auth_a, json={
+                    "question": "Проверка повтора геокодирования",
+                }))
+                assert repeated[-1][0] == "final"
+                assert "99998» не найден" in repeated[-1][1]["turn"]["answer"]
+                assert [data["tool"] for kind, data in repeated if kind == "tool_start"] == ["geocode"]
 
                 # Simultaneous requests in the same conversation cannot insert two turns.
                 duplicates = await asyncio.gather(*(

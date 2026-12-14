@@ -15,23 +15,29 @@ class ModelFixture(BaseHTTPRequestHandler):
         assert demand["provider"]["allow_fallbacks"] is False
         assert demand["provider"]["only"] == ["test-route"]
         last = demand["messages"][-1]
-        if last["role"] == "tool":
+        original = next(row for row in demand["messages"] if row["role"] == "user")
+        repeat = json.loads(original["content"])["question"] == "Проверка повтора геокодирования"
+        if last["role"] == "tool" and not repeat:
             result = json.loads(last["content"])
             rows = result.get("result") or []
             names = ", ".join(row["name"] or row["kind"] for row in rows)
             message = {"role": "assistant", "content": f"В снимке: {names}. Меню не проверено."}
             finish = "stop"
         else:
-            payload = json.loads(last["content"])
+            payload = json.loads(original["content"])
             question, context = payload["question"], payload["context"]
             assert "search_food" in {item["function"]["name"] for item in demand["tools"]}
-            if "втор" in question.casefold():
+            if repeat:
+                function = {"name": "geocode", "arguments": json.dumps({
+                    "street": "Ворошиловский проспект", "housenumber": "99998",
+                }, ensure_ascii=False)}
+            elif "втор" in question.casefold():
                 function = {"name": "place_details", "arguments": json.dumps({"place_id": context["latest_cards"][1]["id"]})}
             else:
                 function = {"name": "search_food", "arguments": json.dumps({"query": question}, ensure_ascii=False)}
             sleep(0.35)
             message = {"role": "assistant", "content": None,
-                       "tool_calls": [{"id": "call_test", "type": "function", "function": function}]}
+                       "tool_calls": [{"id": f"call_test_{len(demand['messages'])}", "type": "function", "function": function}]}
             finish = "tool_calls"
         response = json.dumps({
             "id": "chatcmpl-fixture", "object": "chat.completion", "created": 123,

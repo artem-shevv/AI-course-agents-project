@@ -7,6 +7,7 @@ import math
 import re
 from typing import Literal
 
+from .addresses import house_key, street_parts, street_variants
 from .config import EMBEDDING_DIM, EMBEDDING_MODEL, EMBEDDING_REVISION, FOOD, ROOT
 from .store import Store
 
@@ -22,7 +23,12 @@ CUISINES = {
 }
 SOURCE_TYPES = {"node": 0, "way": 1, "relation": 2}
 COLUMNS = "id, osm_type, osm_id, kind, name, brand, street, housenumber, opening_hours, cuisine, description, lat, lon"
-DISTANCE = "round((6371000 * acos(least(1.0, greatest(-1.0, sin(radians(lat))*sin(radians(%s)) + cos(radians(lat))*cos(radians(%s))*cos(radians(lon-%s))))))::integer"
+DISTANCE = """round(
+    6371000 * acos(least(1.0, greatest(-1.0,
+        sin(radians(lat)) * sin(radians(%s))
+        + cos(radians(lat)) * cos(radians(%s)) * cos(radians(lon - %s))
+    )))
+)::integer"""
 KINDS = (
     "pharmacy", "cafe", "restaurant", "fast_food", "supermarket", "convenience",
     "outpost", "bank", "school", "kindergarten", "playground", "park", "fuel",
@@ -171,14 +177,39 @@ class Catalog:
         )
 
     async def geocode(self, street: str, house: str) -> list[dict]:
-        street, house = fold(street), fold(house)
-        if not street or not house:
+        key, street_type = street_parts(street)
+        number = house_key(house)
+        if not key or not number:
             raise ValueError("Укажи название улицы и номер дома.")
+        rows = await self.store.read(
+            """SELECT street, housenumber, street_key, lat, lon, osm_type, osm_id FROM addresses
+            WHERE street_key=ANY(%s) AND house_key=%s AND (%s='' OR street_type=%s)
+            ORDER BY street_key=%s DESC, priority DESC, osm_type, osm_id LIMIT 60""",
+            (street_variants(key), number, street_type, street_type, key),
+        )
+        exact = [row for row in rows if row["street_key"] == key] or rows
+        points = []
+        for row in exact:
+            if any(math.hypot((row["lat"] - point["lat"]) * 111200,
+                              (row["lon"] - point["lon"]) * 75500) < 70 for point in points):
+                continue
+            points.append({field: value for field, value in row.items() if field != "street_key"})
+            if len(points) == 3:
+                break
+        return points
+
+    async def nearby(self, lat: float, lon: float, kind: str = "food", radius_m: int = 1000, limit: int = 5) -> list[dict]:
+        require_point(lat, lon)
+        if kind != "food":
+            self.validate_kind(kind)
+        if not 50 <= radius_m <= 20000:
+            raise ValueError("Радиус: от 50 до 20 000 метров.")
+        kinds = list(FOOD) if kind == "food" else [kind]
         return await self.store.read(
-            """SELECT street, housenumber, lat, lon FROM places
-            WHERE strpos(replace(lower(street), 'ё', 'е'), %s)>0 AND lower(housenumber)=%s
-            GROUP BY street, housenumber, lat, lon
-            ORDER BY lower(street)=%s DESC, street, lat, lon LIMIT 3""", (street, house, street),
+            f"""WITH matches AS (
+                SELECT {COLUMNS}, {DISTANCE} AS distance_m FROM places WHERE kind=ANY(%s)
+            ) SELECT * FROM matches WHERE distance_m<=%s ORDER BY distance_m, id LIMIT %s""",
+            (lat, lat, lon, kinds, radius_m, max(1, min(8, limit))),
         )
 
     async def nearest(self, lat: float, lon: float, kind: str, shortlist: list[int] | None = None) -> list[dict]:

@@ -7,6 +7,7 @@ import logging
 from uuid import UUID, uuid4
 
 from google.adk.agents import Agent, RunConfig
+from google.adk.agents.invocation_context import LlmCallsLimitExceededError
 from google.adk.models.base_llm import BaseLlm
 from google.adk.models.lite_llm import LiteLlm
 from google.adk.runners import Runner
@@ -14,6 +15,7 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 import tiktoken
 
+from .addresses import house_key, nearby_request, street_parts
 from .catalog import Catalog
 from .config import Settings
 
@@ -25,6 +27,7 @@ TOOLS = {
     "count_places": "Считаю объекты в снимке",
     "geocode": "Ищу адрес на карте",
     "nearest_place": "Сравниваю расстояния",
+    "nearby_places": "Ищу ближайшие места от найденного дома",
     "place_details": "Проверяю карточку места",
 }
 INSTRUCTIONS = """
@@ -34,9 +37,11 @@ INSTRUCTIONS = """
 search_food: передай содержательную фразу без 'найди' и без адреса, сохрани название блюда.
 Не используй find_places для поиска названия ресторана. Поле name или похожий смысл не означает
 наличие блюда в меню. Если результатов нет, скажи об этом и предложи уточнить запрос.
-Для 'рядом с адресом' сначала geocode, затем search_food с координатами (для блюда) или
-nearest_place (для категории). Если адрес неоднозначен, попроси уточнить, не выбирай наугад:
-дубли одного адреса в пределах 100 м — это тот же адрес. Расстояния по прямой.
+Для ближайших заведений от точного адреса используй nearby_at_address: kind='food' для кафе,
+ресторанов и быстрого питания вместе либо конкретная категория. Для конкретного блюда сначала
+geocode, затем search_food с полученными координатами. Передавай название улицы и номер дома,
+включая дробь, без подмены на соседний дом. Если точного адреса нет в снимке или он неоднозначен,
+не повторяй тот же поиск; попроси проверить адрес или прислать координаты. Расстояния по прямой.
 Для 'второй', 'его часы' и подобных уточнений используй упорядоченные карточки из контекста и
 их ID; при запросе подробностей обязательно place_details. Для 'какой из них ближе'
 после геокодирования вызови nearest_place с only_previous=true. Порядок карточек соответствует
@@ -96,6 +101,8 @@ class ToolTrace:
         self.emit = emit
         self.steps: list[dict] = []
         self.places: dict[int, dict] = {}
+        self.addresses: dict[tuple, dict] = {}
+        self.address_note = ""
 
     async def call(self, name: str, action: Callable[[], Awaitable], *, show_places: bool = False) -> dict:
         if len(self.steps) >= 16:
@@ -128,6 +135,53 @@ class ToolTrace:
             self.emit("places", {"places": list(self.places.values())})
         return {"ok": True, "result": result}
 
+    async def geocode(self, catalog: Catalog, street: str, house: str) -> dict:
+        key = (*street_parts(street), house_key(house))
+        if key in self.addresses:
+            return self.addresses[key]
+        result = await self.call("geocode", lambda: catalog.geocode(street, house))
+        if result["ok"]:
+            matches = result["result"]
+            note = ""
+            if not matches:
+                note = f"Точный адрес «{street}, {house}» не найден в адресном слое карты. Проверьте номер дома или пришлите координаты."
+            elif len(matches) > 1:
+                note = f"Для адреса «{street}, {house}» нашлось несколько разных точек. Уточните тип улицы или пришлите координаты."
+            result = {**result, "address_note": note}
+            self.addresses[key] = result
+            self.address_note = note
+        return result
+
+
+async def resolve_nearby(catalog: Catalog, trace: ToolTrace, street: str, house: str,
+                         kind: str, radius_m: int, limit: int) -> dict:
+    lookup = await trace.geocode(catalog, street, house)
+    if not lookup["ok"]:
+        return lookup
+    if lookup["address_note"]:
+        return {"ok": False, "error": lookup["address_note"]}
+    origin = lookup["result"][0]
+    places = await trace.call(
+        "nearby_places", lambda: catalog.nearby(origin["lat"], origin["lon"], kind, radius_m, limit),
+        show_places=True,
+    )
+    return {**places, "origin": origin, "radius_m": radius_m}
+
+
+def address_answer(result: dict) -> str:
+    if not result["ok"]:
+        return result["error"]
+    origin = result["origin"]
+    address = f"{origin['street']}, {origin['housenumber']}"
+    places = result["result"]
+    if not places:
+        return f"Адрес «{address}» найден, но в радиусе {result['radius_m']} м подходящих мест в снимке нет."
+    lines = []
+    for index, place in enumerate(places, 1):
+        name = place["name"] or place["brand"] or "Место без названия"
+        lines.append(f"{index}. {name} — {place['distance_m']} м")
+    return f"Ближайшие места к адресу «{address}»:\n" + "\n".join(lines) + "\nРасстояния по прямой."
+
 
 def make_tools(catalog: Catalog, trace: ToolTrace, previous: list[int]) -> list:
     async def search_food(query: str, limit: int = 5, lat: float | None = None,
@@ -147,7 +201,12 @@ def make_tools(catalog: Catalog, trace: ToolTrace, previous: list[int]) -> list:
 
     async def geocode(street: str, housenumber: str) -> dict:
         """Найди координаты по названию улицы и точному номеру дома, включая корпус."""
-        return await trace.call("geocode", lambda: catalog.geocode(street, housenumber))
+        return await trace.geocode(catalog, street, housenumber)
+
+    async def nearby_at_address(street: str, housenumber: str, kind: str = "food",
+                                radius_m: int = 1000, limit: int = 5) -> dict:
+        """Ближайшие места от точного дома. food: кафе, рестораны и быстрое питание вместе. Радиус в метрах."""
+        return await resolve_nearby(catalog, trace, street, housenumber, kind, radius_m, limit)
 
     async def nearest_place(lat: float, lon: float, kind: str = "restaurant", only_previous: bool = False) -> dict:
         """Найди ближайший объект по прямой. only_previous сравнивает только карточки предыдущей выдачи."""
@@ -160,15 +219,22 @@ def make_tools(catalog: Catalog, trace: ToolTrace, previous: list[int]) -> list:
         """Получить подробности места по точному ID из карточек или ответа инструмента."""
         return await trace.call("place_details", lambda: catalog.details(place_id), show_places=True)
 
-    return [search_food, find_places, count_places, geocode, nearest_place, place_details]
+    return [search_food, find_places, count_places, geocode, nearby_at_address, nearest_place, place_details]
 
 
 async def ask_agent(
     model: BaseLlm, catalog: Catalog, user_id: UUID, question: str, history: list[dict],
     selected: int | None, emit: Emit,
 ) -> dict:
-    context, previous = await asyncio.to_thread(conversation_context, history, selected)
     trace = ToolTrace(emit)
+    usage = {"input_tokens": 0, "output_tokens": 0}
+    emit("status", {"label": "Обрабатываю вопрос"})
+    direct = nearby_request(question)
+    if direct is not None:
+        result = await resolve_nearby(catalog, trace, direct.street, direct.house, direct.kind, 1000, 5)
+        return {"answer": address_answer(result), "places": list(trace.places.values()), "steps": trace.steps, "usage": usage}
+
+    context, previous = await asyncio.to_thread(conversation_context, history, selected)
     agent = Agent(
         name="don_compass", model=model, instruction=INSTRUCTIONS,
         tools=make_tools(catalog, trace, previous),
@@ -181,20 +247,24 @@ async def ask_agent(
     request = types.Content(role="user", parts=[types.Part.from_text(text=json.dumps({
         "context": context, "question": question,
     }, ensure_ascii=False))])
-    emit("status", {"label": "Обрабатываю вопрос"})
-    usage = {"input_tokens": 0, "output_tokens": 0}
     answer = ""
-    async for event in runner.run_async(
-        user_id=str(user_id), session_id=session_id, new_message=request,
-        run_config=RunConfig(max_llm_calls=6),
-    ):
-        if event.usage_metadata and not event.partial:
-            usage["input_tokens"] += event.usage_metadata.prompt_token_count or 0
-            usage["output_tokens"] += event.usage_metadata.candidates_token_count or 0
-        if event.error_code:
-            raise RuntimeError("ADK did not complete successfully")
-        if event.is_final_response() and event.content:
-            answer = "\n".join(part.text for part in event.content.parts or [] if part.text and not part.thought).strip()
+    try:
+        async for event in runner.run_async(
+            user_id=str(user_id), session_id=session_id, new_message=request,
+            run_config=RunConfig(max_llm_calls=6),
+        ):
+            if event.usage_metadata and not event.partial:
+                usage["input_tokens"] += event.usage_metadata.prompt_token_count or 0
+                usage["output_tokens"] += event.usage_metadata.candidates_token_count or 0
+            if event.error_code:
+                raise RuntimeError("ADK did not complete successfully")
+            if event.is_final_response() and event.content:
+                answer = "\n".join(part.text for part in event.content.parts or [] if part.text and not part.thought).strip()
+    except LlmCallsLimitExceededError:
+        LOG.info("ADK hit its call limit after %d tool steps", len(trace.steps))
     if not answer:
-        raise RuntimeError("ADK returned no answer")
+        if trace.places:
+            answer = "Показываю найденные места на карте. Развёрнутый ответ не удалось завершить."
+        else:
+            answer = trace.address_note or "Не удалось найти места в пределах поиска. Уточните, что ищете, и укажите адрес или район."
     return {"answer": answer, "places": list(trace.places.values()), "steps": trace.steps, "usage": usage}

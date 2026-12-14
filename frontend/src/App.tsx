@@ -207,7 +207,7 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
         setConversations(list => [chat, ...list]);
         localStorage.setItem(storageKey, id);
       }
-      await ask(id, text, selected, abort.signal, (event: AppEvent) => {
+      await ask(id, text, selectedPlace?.id ?? null, abort.signal, (event: AppEvent) => {
         switch (event.type) {
           case "status":
             setLive(turn => turn && { ...turn, status: event.data.label });
@@ -252,9 +252,9 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
     catch (reason) { handleError(reason); }
   }
 
-  const latest = [...turns].reverse().find(turn => turn.places.length);
+  const latest = turns.at(-1);
   const mapped = mapAnswer ? turns.find(turn => turn.id === mapAnswer) : latest;
-  const places = live?.places.length ? live.places : mapped?.places ?? EMPTY;
+  const places = live ? live.places : mapped?.places ?? EMPTY;
   const selectedPlace = places.find(place => place.id === selected);
   const canSend = Boolean(catalog?.agent && catalog.catalog === "ready" && !opening);
   let readiness = "";
