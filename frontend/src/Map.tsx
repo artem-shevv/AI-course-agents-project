@@ -18,10 +18,8 @@ export function CityMap({ places, selected, onSelect }: {
 
   useEffect(() => {
     if (!container.current) return;
-    const instance = L.map(container.current, { scrollWheelZoom: false }).setView(ROSTOV, 12);
-    const tiles = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
-      maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-    });
+    const instance = L.map(container.current, { scrollWheelZoom: false, attributionControl: false }).setView(ROSTOV, 12);
+    const tiles = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19 });
     tiles.on("tileerror", () => setTileError(true));
     tiles.on("tileload", () => setTileError(false));
     tiles.addTo(instance);
@@ -67,5 +65,6 @@ export function CityMap({ places, selected, onSelect }: {
   return <div className="map-frame">
     <div className="map" ref={container} aria-label="Интерактивная карта Ростова-на-Дону" />
     {tileError && <p className="map-offline">Подложка недоступна. Адреса и ссылки есть в карточках.</p>}
+    <div className="map-credit">Карта: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">OpenStreetMap</a></div>
   </div>;
 }

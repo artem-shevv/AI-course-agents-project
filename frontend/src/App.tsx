@@ -24,11 +24,11 @@ function Brand() {
 function Auth({ onLogin }: { onLogin: (username: string) => void }) {
   const [register, setRegister] = useState(false);
   const [error, setError] = useState("");
-  const [pending, setPending] = useState(false);
+  const [pending, setPending] = useState<"form" | "demo" | null>(null);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
-    setPending(true);
+    setPending("form");
     setError("");
     try {
       const user = await api<{ username: string }>(register ? "/register" : "/login", "POST", {
@@ -36,7 +36,14 @@ function Auth({ onLogin }: { onLogin: (username: string) => void }) {
       });
       onLogin(user.username);
     } catch (reason) { setError(messageOf(reason)); }
-    finally { setPending(false); }
+    finally { setPending(null); }
+  }
+  async function quickLogin() {
+    setPending("demo");
+    setError("");
+    try { onLogin((await api<{ username: string }>("/demo-login", "POST")).username); }
+    catch (reason) { setError(messageOf(reason)); }
+    finally { setPending(null); }
   }
   return <div className="auth-page">
     <header className="top"><Brand /><span className="top-city"><MapPin size={16} /> Ростов-на-Дону</span></header>
@@ -56,9 +63,11 @@ function Auth({ onLogin }: { onLogin: (username: string) => void }) {
             required minLength={register ? 10 : undefined} maxLength={128}
             placeholder={register ? "Не менее 10 символов" : "Ваш пароль"} /></label>
           {error && <div className="notice" role="alert">{error}</div>}
-          <button type="submit" className="primary" disabled={pending}>{pending ? "Подождите…" : register ? "Создать аккаунт" : "Войти"}</button>
+          <button type="submit" className="primary" disabled={pending !== null}>{pending === "form" ? "Подождите…" : register ? "Создать аккаунт" : "Войти"}</button>
+          {!register && <button type="button" className="quick-login" disabled={pending !== null}
+            onClick={() => void quickLogin()}>{pending === "demo" ? "Открываем…" : "Быстрый вход"}</button>}
         </form>
-        <button type="button" className="text-button" disabled={pending} onClick={() => { setRegister(!register); setError(""); }}>
+        <button type="button" className="text-button" disabled={pending !== null} onClick={() => { setRegister(!register); setError(""); }}>
           {register ? "Уже есть аккаунт? Войти" : "Впервые здесь? Создать аккаунт"}
         </button>
       </section>
@@ -261,7 +270,7 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
           type="button" aria-expanded={historyOpen} aria-label="История диалогов"><History size={21} /></button>
         <Brand />
       </div>
-      <div className="top-right"><span className="top-city"><MapPin size={16} />Ростов-на-Дону</span><span className="account">{username}</span>
+      <div className="top-right"><span className="top-city"><MapPin size={16} />Ростов-на-Дону</span><span className="account">{/^demo_[0-9a-f]{32}$/.test(username) ? "Демо" : username}</span>
         <button className="icon-button" disabled={Boolean(live)} onClick={() => void logout()} type="button" aria-label="Выйти"><LogOut size={18} /></button></div>
     </header>
     <main className="layout">
@@ -272,7 +281,6 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
         <div className="history-list">{conversations.map(chat => <button type="button" className={active === chat.id ? "current" : ""}
           key={chat.id} disabled={Boolean(live) || opening} onClick={() => void selectConversation(chat.id)} title={chat.title}>
           <MessageCircle size={16} /><span>{chat.title}</span></button>)}</div>
-        <a className="source" href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">Данные © OpenStreetMap <ExternalLink size={13} /></a>
       </aside>
 
       <section className="chat panel" aria-label="Диалог с агентом">

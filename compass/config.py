@@ -8,6 +8,14 @@ ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
 
 
+def nonempty_env(*names: str, default: str = "") -> str:
+    for name in names:
+        value = os.getenv(name, "").strip()
+        if value:
+            return value
+    return default
+
+
 @dataclass(frozen=True)
 class Settings:
     database_url: str = field(
@@ -16,10 +24,12 @@ class Settings:
         ),
         repr=False,
     )
-    api_key: str = field(default_factory=lambda: os.getenv("MODEL_API_KEY", ""), repr=False)
-    api_base: str = field(default_factory=lambda: os.getenv("MODEL_API_BASE", "https://polza.ai/api/v1"))
-    model: str = field(default_factory=lambda: os.getenv("MODEL_NAME", "deepseek/deepseek-v4-flash"))
-    provider: str = field(default_factory=lambda: os.getenv("MODEL_PROVIDER", "streamlake/fp8"))
+    api_key: str = field(default_factory=lambda: nonempty_env("MODEL_API_KEY", "API_KEY", "OPENAI_API_KEY"), repr=False)
+    api_base: str = field(default_factory=lambda: nonempty_env(
+        "MODEL_API_BASE", "BASE_URL", "OPENAI_BASE_URL", default="https://polza.ai/api/v1",
+    ))
+    model: str = field(default_factory=lambda: nonempty_env("MODEL_NAME", "MODEL", default="deepseek/deepseek-v4-flash"))
+    provider: str = field(default_factory=lambda: os.getenv("MODEL_PROVIDER", os.getenv("PROVIDER", "streamlake/fp8")).strip())
     secure_cookie: bool = field(default_factory=lambda: os.getenv("COOKIE_SECURE", "false").lower() == "true")
     frontend: Path = ROOT / "frontend" / "dist"
 

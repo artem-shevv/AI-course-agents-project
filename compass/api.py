@@ -125,6 +125,18 @@ async def login(data: Credentials, request: Request) -> Response:
     return await issue_session(request, user)
 
 
+@post("/api/demo-login", status_code=200)
+async def demo_login(request: Request) -> Response:
+    same_origin(request)
+    protect_auth(request)
+    state = request.app.state
+    # The generated login is longer than the password login accepts; the cookie is the only credential.
+    user = await state.store.create_account("demo_" + uuid4().hex, state.dummy_hash)
+    if user is None:
+        fail(503, "Не удалось открыть демо. Попробуйте ещё раз.")
+    return await issue_session(request, user)
+
+
 @post("/api/logout", status_code=200)
 async def logout(request: Request) -> Response:
     same_origin(request)
@@ -291,7 +303,8 @@ def create_app(settings: Settings | None = None, *, model=None, encoder=None) ->
             fail(503, "Интерфейс не собран. Запустите MVP через Docker Compose.")
         return File(index, media_type="text/html", content_disposition_type="inline")
 
-    routes = [frontend, status, me, register, login, logout, list_conversations, new_conversation, get_conversation, ask]
+    routes = [frontend, status, me, register, login, demo_login, logout,
+              list_conversations, new_conversation, get_conversation, ask]
     assets = settings.frontend / "assets"
     if assets.is_dir():
         routes.append(create_static_files_router(path="/assets", directories=[assets], name="assets", include_in_schema=False))

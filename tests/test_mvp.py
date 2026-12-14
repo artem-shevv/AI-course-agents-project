@@ -23,6 +23,26 @@ def test_snapshot_keeps_original_name_and_osm_identity():
     assert len({row["id"] for row in rows}) == len(rows)
 
 
+def test_settings_accept_course_env_without_shadowing_it_with_empty_values(monkeypatch):
+    monkeypatch.setenv("API_KEY", "legacy-test-key")
+    monkeypatch.setenv("BASE_URL", "https://legacy.example/v1")
+    monkeypatch.setenv("MODEL", "legacy-model")
+    monkeypatch.setenv("PROVIDER", "legacy-route")
+    monkeypatch.setenv("MODEL_API_KEY", "  ")
+    monkeypatch.delenv("MODEL_API_BASE", raising=False)
+    monkeypatch.delenv("MODEL_NAME", raising=False)
+    monkeypatch.delenv("MODEL_PROVIDER", raising=False)
+    legacy = Settings()
+    assert (legacy.api_key, legacy.api_base, legacy.model, legacy.provider) == (
+        "legacy-test-key", "https://legacy.example/v1", "legacy-model", "legacy-route",
+    )
+    monkeypatch.setenv("MODEL_API_KEY", "new-test-key")
+    monkeypatch.setenv("MODEL_PROVIDER", "")
+    current = Settings()
+    assert current.api_key == "new-test-key"
+    assert current.provider == ""
+
+
 def events(response):
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].startswith("text/event-stream")
@@ -103,6 +123,16 @@ async def test_real_adk_stream_context_and_tenant_isolation():
                 assert next(data for kind, data in terminal if kind == "error")["code"] == "busy"
                 await a.post("/api/logout", headers=auth_a)
                 assert (await a.get("/api/me", headers=auth_a)).status_code == 401
+
+                # The quick-login button issues independent sessions, not a shared demo account.
+                assert (await a.post("/api/demo-login", headers={"Origin": "https://example.org"})).status_code == 403
+                guest_a = await a.post("/api/demo-login")
+                guest_b = await b.post("/api/demo-login")
+                assert guest_a.status_code == guest_b.status_code == 200
+                assert guest_a.json()["username"] != guest_b.json()["username"]
+                assert (await a.get(path)).json() == (await b.get(path)).json() == []
+                demo_chat = (await a.post(path)).json()["id"]
+                assert (await b.get(f"{path}/{demo_chat}")).status_code == 404
     finally:
         await asyncio.to_thread(model_server.shutdown)
         model_server.server_close()
