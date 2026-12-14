@@ -1,0 +1,45 @@
+name: don-compass
+services:
+  db:
+    image: pgvector/pgvector:0.8.1-pg17
+    environment:
+      POSTGRES_DB: compass
+      POSTGRES_USER: compass
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-don-compass-local}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U compass -d compass"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - database:/var/lib/postgresql/data
+
+  app:
+    build: .
+    ports:
+      - "127.0.0.1:${APP_PORT:-8797}:8080"
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: compass
+      PGUSER: compass
+      PGPASSWORD: ${POSTGRES_PASSWORD:-don-compass-local}
+      MODEL_API_KEY: ${MODEL_API_KEY:-}
+      MODEL_API_BASE: ${MODEL_API_BASE:-https://polza.ai/api/v1}
+      MODEL_NAME: ${MODEL_NAME:-deepseek/deepseek-v4-flash}
+      MODEL_PROVIDER: ${MODEL_PROVIDER-streamlake/fp8}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      HF_HOME: /models
+      HF_HUB_DISABLE_XET: "1"
+      OMP_NUM_THREADS: "4"
+      MKL_NUM_THREADS: "4"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - models:/models
+
+volumes:
+  database:
+  models:

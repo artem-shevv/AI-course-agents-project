@@ -1,0 +1,109 @@
+import asyncio
+import json
+import os
+from http.server import ThreadingHTTPServer
+from threading import Thread
+from uuid import uuid4
+
+import httpx
+import pytest
+from litestar.testing import AsyncTestClient
+
+from compass.api import create_app
+from compass.catalog import SOURCE, snapshot
+from compass.config import Settings
+from tests.model_fixture import ModelFixture
+
+
+def test_snapshot_keeps_original_name_and_osm_identity():
+    rows = snapshot(SOURCE.read_bytes())
+    match = next(row for row in rows if row["osm_id"] == 7215810555)
+    assert match["name"] == "Пельмень"
+    assert "пельмень" in match["search_text"]
+    assert len({row["id"] for row in rows}) == len(rows)
+
+
+def events(response):
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+    messages = []
+    for frame in response.text.replace("\r\n", "\n").split("\n\n"):
+        event = next((line[7:] for line in frame.splitlines() if line.startswith("event: ")), None)
+        if event:
+            payload = next(line[6:] for line in frame.splitlines() if line.startswith("data: "))
+            messages.append((event, json.loads(payload)))
+    return messages
+
+
+async def register(client):
+    username = "test_" + uuid4().hex[:12]
+    response = await client.post("/api/register", json={"username": username, "password": "test-password-123"})
+    assert response.status_code == 200, response.text
+    cookie = response.headers["set-cookie"]
+    assert all(flag in cookie.lower() for flag in ("httponly", "samesite=lax"))
+    return username, {"Cookie": f"compass_session={response.cookies['compass_session']}"}
+
+
+@pytest.mark.skipif(not os.getenv("COMPASS_TEST_DSN"), reason="Set COMPASS_TEST_DSN to an isolated PostgreSQL with pgvector")
+async def test_real_adk_stream_context_and_tenant_isolation():
+    model_server = ThreadingHTTPServer(("127.0.0.1", 0), ModelFixture)
+    thread = Thread(target=model_server.serve_forever, daemon=True)
+    thread.start()
+    settings = Settings(
+        database_url=os.environ["COMPASS_TEST_DSN"], api_key="fixture-key",
+        api_base=f"http://127.0.0.1:{model_server.server_port}/v1", model="test-model", provider="test-route",
+    )
+    try:
+        async with AsyncTestClient(app=create_app(settings), cookies=None) as admin:
+            async with asyncio.timeout(240):
+                while True:
+                    status = (await admin.get("/api/status")).json()
+                    if status["catalog"] != "indexing":
+                        break
+                    await asyncio.sleep(.2)
+            assert status["catalog"] == "ready", status
+            assert status["indexed_count"] > 500
+
+            transport = httpx.ASGITransport(app=admin.app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as a, \
+                       httpx.AsyncClient(transport=transport, base_url="http://testserver") as b:
+                user_a, auth_a = await register(a)
+                _, auth_b = await register(b)
+                assert (await a.get("/api/me", headers=auth_a)).json() == {"username": user_a}
+                assert (await a.post("/api/conversations", headers={**auth_a, "Origin": "https://example.org"})).status_code == 403
+                path = "/api/conversations"
+                chat_a = (await a.post(path, headers=auth_a)).json()["id"]
+                chat_b = (await b.post(path, headers=auth_b)).json()["id"]
+                assert (await b.get(f"{path}/{chat_a}", headers=auth_b)).status_code == 404
+                assert (await b.post(f"{path}/{chat_a}/ask", headers=auth_b, json={"question": "пельмени"})).status_code == 404
+                assert [chat["id"] for chat in (await b.get(path, headers=auth_b)).json()] == [chat_b]
+                response_a, response_b = await asyncio.gather(
+                    a.post(f"{path}/{chat_a}/ask", headers=auth_a, json={"question": "пельмени"}),
+                    b.post(f"{path}/{chat_b}/ask", headers=auth_b, json={"question": "хинкали и хачапури"}),
+                )
+                first = events(response_a)
+                assert [kind for kind, _ in first] == ["status", "status", "tool_start", "tool_end", "places", "final"], first
+                assert first[2][1]["tool"] == "search_food"
+                assert first[5][1]["turn"]["usage"] == {"input_tokens": 80, "output_tokens": 30}
+                cards = first[-1][1]["turn"]["places"]
+                assert cards[0]["name"] == "Пельмень", cards
+                assert events(response_b)[-1][1]["turn"]["question"] == "хинкали и хачапури"
+
+                follow_up = events(await a.post(f"{path}/{chat_a}/ask", headers=auth_a, json={"question": "А второй?"}))
+                assert follow_up[2][1]["tool"] == "place_details"
+                assert follow_up[-1][1]["turn"]["places"][0]["id"] == cards[1]["id"]
+                assert len((await a.get(f"{path}/{chat_a}", headers=auth_a)).json()["turns"]) == 2
+
+                # Simultaneous requests in the same conversation cannot insert two turns.
+                duplicates = await asyncio.gather(*(
+                    a.post(f"{path}/{chat_a}/ask", headers=auth_a, json={"question": "пельмени"}) for _ in range(2)
+                ))
+                terminal = [events(response)[-1] for response in duplicates]
+                assert sorted(kind for kind, _ in terminal) == ["error", "final"]
+                assert next(data for kind, data in terminal if kind == "error")["code"] == "busy"
+                await a.post("/api/logout", headers=auth_a)
+                assert (await a.get("/api/me", headers=auth_a)).status_code == 401
+    finally:
+        await asyncio.to_thread(model_server.shutdown)
+        model_server.server_close()
+        thread.join(timeout=3)

@@ -1,0 +1,32 @@
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+ROOT = Path(__file__).resolve().parents[1]
+load_dotenv(ROOT / ".env")
+
+
+@dataclass(frozen=True)
+class Settings:
+    database_url: str = field(
+        default_factory=lambda: os.getenv(
+            "DATABASE_URL", "" if os.getenv("PGHOST") else "postgresql://compass:don-compass-local@127.0.0.1:5432/compass"
+        ),
+        repr=False,
+    )
+    api_key: str = field(default_factory=lambda: os.getenv("MODEL_API_KEY", ""), repr=False)
+    api_base: str = field(default_factory=lambda: os.getenv("MODEL_API_BASE", "https://polza.ai/api/v1"))
+    model: str = field(default_factory=lambda: os.getenv("MODEL_NAME", "deepseek/deepseek-v4-flash"))
+    provider: str = field(default_factory=lambda: os.getenv("MODEL_PROVIDER", "streamlake/fp8"))
+    secure_cookie: bool = field(default_factory=lambda: os.getenv("COOKIE_SECURE", "false").lower() == "true")
+    frontend: Path = ROOT / "frontend" / "dist"
+
+
+EMBEDDING_MODEL = "intfloat/multilingual-e5-small"
+EMBEDDING_REVISION = "fd1525a9fd15316a2d503bf26ab031a61d056e98"
+EMBEDDING_DIM = 384
+FOOD = ("restaurant", "cafe", "fast_food")
+SESSION_DAYS = 7
+RUN_SECONDS = 90

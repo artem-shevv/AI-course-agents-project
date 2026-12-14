@@ -1,0 +1,31 @@
+[project]
+name = "don-compass"
+version = "0.1.0"
+description = "Rostov-on-Don map assistant"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "argon2-cffi>=23.1,<26",
+  "google-adk>=1.26,<2",
+  "litellm>=1.78,<2",
+  "litestar>=2.18,<3",
+  "psycopg[binary,pool]>=3.2,<4",
+  "python-dotenv>=1.1,<2",
+  "sentence-transformers>=5.1,<6",
+  "tiktoken>=0.11,<1",
+  "torch>=2.6,<3",
+  "uvicorn>=0.35,<1",
+]
+
+[dependency-groups]
+dev = ["httpx>=0.28,<1", "pytest>=8.4,<10", "pytest-asyncio>=1,<2"]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
