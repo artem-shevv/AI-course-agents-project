@@ -3,7 +3,7 @@ import json
 import os
 from http.server import ThreadingHTTPServer
 from threading import Thread
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -162,8 +162,25 @@ async def test_real_adk_stream_context_and_tenant_isolation():
                 terminal = [events(response)[-1] for response in duplicates]
                 assert sorted(kind for kind, _ in terminal) == ["error", "final"]
                 assert next(data for kind, data in terminal if kind == "error")["code"] == "busy"
+
+                assert (await b.delete(f"{path}/{chat_a}", headers=auth_b)).status_code == 404
+                assert (await a.delete(f"{path}/{chat_a}", headers={**auth_a, "Origin": "https://example.org"})).status_code == 403
+                store = admin.app.state.store
+                owner = await store.account(user_a)
+                run_id = uuid4()
+                assert await store.claim(UUID(chat_a), owner["id"], run_id)
+                assert (await a.delete(f"{path}/{chat_a}", headers=auth_a)).status_code == 409
+                await store.release(UUID(chat_a), run_id)
+                assert (await a.get(f"{path}/{chat_a}", headers=auth_a)).json()["turns"]
+                assert (await a.delete(f"{path}/{chat_a}", headers=auth_a)).json() == {"ok": True}
+                assert await store.one("SELECT id FROM turns WHERE conversation_id=%s", (UUID(chat_a),)) is None
+                assert (await a.get(f"{path}/{chat_a}", headers=auth_a)).status_code == 404
+                assert (await a.delete(f"{path}/{chat_a}", headers=auth_a)).status_code == 404
+                assert (await a.get(path, headers=auth_a)).json() == []
+                assert (await b.get(f"{path}/{chat_b}", headers=auth_b)).json()["turns"]
                 await a.post("/api/logout", headers=auth_a)
                 assert (await a.get("/api/me", headers=auth_a)).status_code == 401
+                assert (await a.delete(f"{path}/{chat_b}")).status_code == 401
 
                 # The quick-login button issues independent sessions, not a shared demo account.
                 assert (await a.post("/api/demo-login", headers={"Origin": "https://example.org"})).status_code == 403

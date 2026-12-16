@@ -50,13 +50,23 @@ h1, h2, p { margin: 0; }
 .sidebar h2 { display: flex; align-items: center; gap: 8px; margin: 28px 8px 8px; font-size: 14px; color: var(--muted); }
 .sidebar-empty { font-size: 14px; color: var(--muted); margin: 5px 8px; }
 .history-list { overflow: auto; margin: 0 -3px; padding: 4px; }
-.history-list button {
-  display: flex; align-items: center; gap: 8px; width: 100%; margin-bottom: 4px;
+.history-row { display: flex; align-items: center; gap: 4px; margin-bottom: 4px; }
+.history-chat {
+  display: flex; flex: 1; align-items: center; gap: 8px; min-width: 0;
   border: 1px solid transparent; background: transparent; border-radius: 10px; padding: 9px; text-align: left;
 }
-.history-list svg { flex: 0 0 auto; color: var(--pine); }
-.history-list span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
-.history-list button.current, .history-list button:hover:not(:disabled) { background: #f8fbf8; border-color: #cfdfd5; }
+.history-chat svg { flex: 0 0 auto; color: var(--pine); }
+.history-chat span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 14px; }
+.history-chat.current, .history-chat:hover:not(:disabled) { background: #f8fbf8; border-color: #cfdfd5; }
+.history-delete { flex: 0 0 auto; display: grid; place-items: center; width: 36px; height: 36px; border: 0; border-radius: 9px; background: transparent; color: var(--muted); }
+.history-delete:hover:not(:disabled) { background: #fbeae2; color: var(--rust); }
+.delete-dialog { width: min(390px, calc(100% - 32px)); padding: 23px; border: 1px solid var(--line); border-radius: 18px; color: var(--ink); box-shadow: var(--shadow); }
+.delete-dialog::backdrop { background: #152a246e; }
+.delete-dialog h2 { font-size: 22px; }
+.delete-dialog p { margin: 10px 0 14px; overflow-wrap: anywhere; }
+.delete-actions { display: flex; justify-content: flex-end; gap: 9px; }
+.delete-actions button { min-height: 42px; padding: 8px 13px; border: 1px solid var(--line); border-radius: 9px; background: #f3f7f4; font-weight: 750; }
+.delete-actions .delete-confirm { border-color: var(--rust); background: var(--rust); color: white; }
 .chat { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
 .chat-head, .map-head {
   min-height: 69px; border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 11px; padding: 13px clamp(15px, 2vw, 24px);

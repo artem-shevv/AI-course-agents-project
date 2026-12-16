@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { ArrowUp, Check, ChevronDown, Compass, ExternalLink, History, LoaderCircle, LogOut, MapPin, MessageCircle, Plus, Search, Square, Utensils } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, Compass, ExternalLink, History, LoaderCircle, LogOut, MapPin, MessageCircle, Plus, Search, Square, Trash2, Utensils } from "lucide-react";
 import { api, ask, HttpError, messageOf, type AppEvent, type CatalogStatus, type Conversation, type Place, type Step, type Turn } from "./api";
 import { CityMap } from "./Map";
 
@@ -121,9 +121,13 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
   const [opening, setOpening] = useState(true);
   const [catalog, setCatalog] = useState<CatalogStatus | null>(null);
   const [mapAnswer, setMapAnswer] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Conversation | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
   const input = useRef<HTMLTextAreaElement>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const mapPanel = useRef<HTMLElement>(null);
+  const deleteDialog = useRef<HTMLDialogElement>(null);
   const controller = useRef<AbortController | null>(null);
   const storageKey = `compass:last:${username}`;
 
@@ -187,6 +191,32 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
       localStorage.setItem(storageKey, id);
     } catch (reason) { handleError(reason); }
     finally { setOpening(false); }
+  }
+
+  function confirmDeletion(chat: Conversation) {
+    setDeleteTarget(chat);
+    setDeleteError("");
+    deleteDialog.current?.showModal();
+  }
+
+  async function deleteConversation() {
+    if (!deleteTarget || deleting) return;
+    const id = deleteTarget.id;
+    setDeleting(true);
+    setDeleteError("");
+    try {
+      await api(`/conversations/${id}`, "DELETE");
+    } catch (reason) {
+      if (!(reason instanceof HttpError && reason.status === 404)) {
+        if (reason instanceof HttpError && reason.status === 401) onLogout();
+        else setDeleteError(messageOf(reason));
+        return;
+      }
+    } finally { setDeleting(false); }
+    deleteDialog.current?.close();
+    setConversations(list => list.filter(chat => chat.id !== id));
+    if (localStorage.getItem(storageKey) === id) localStorage.removeItem(storageKey);
+    if (active === id) newChat();
   }
 
   async function submit(event?: FormEvent) {
@@ -278,9 +308,15 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
         <button type="button" className="new-chat" disabled={Boolean(live) || opening} onClick={newChat}><Plus size={19} /> Новый диалог</button>
         <h2><History size={16} /> Диалоги</h2>
         {!conversations.length && <p className="sidebar-empty">Здесь появятся ваши диалоги.</p>}
-        <div className="history-list">{conversations.map(chat => <button type="button" className={active === chat.id ? "current" : ""}
-          key={chat.id} disabled={Boolean(live) || opening} onClick={() => void selectConversation(chat.id)} title={chat.title}>
-          <MessageCircle size={16} /><span>{chat.title}</span></button>)}</div>
+        <div className="history-list">{conversations.map(chat => <div className="history-row" key={chat.id}>
+          <button type="button" className={active === chat.id ? "history-chat current" : "history-chat"}
+            disabled={Boolean(live) || opening} onClick={() => void selectConversation(chat.id)} title={chat.title}>
+            <MessageCircle size={16} /><span>{chat.title}</span></button>
+          <button type="button" className="history-delete" disabled={Boolean(live) || opening}
+            onClick={() => confirmDeletion(chat)} title="Удалить диалог" aria-label={`Удалить диалог «${chat.title}»`}>
+            <Trash2 size={16} aria-hidden="true" />
+          </button>
+        </div>)}</div>
       </aside>
 
       <section className="chat panel" aria-label="Диалог с агентом">
@@ -332,6 +368,17 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
         </div>
       </section>
     </main>
+    <dialog ref={deleteDialog} className="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description"
+      onClose={() => setDeleteTarget(null)} onCancel={event => { if (deleting) event.preventDefault(); }}>
+      <h2 id="delete-title">Удалить диалог?</h2>
+      <p id="delete-description">«{deleteTarget?.title}» и его сообщения будут удалены без возможности восстановления.</p>
+      {deleteError && <p className="notice" role="alert">{deleteError}</p>}
+      <div className="delete-actions">
+        <button type="button" autoFocus disabled={deleting} onClick={() => deleteDialog.current?.close()}>Отмена</button>
+        <button type="button" className="delete-confirm" disabled={deleting}
+          onClick={() => void deleteConversation()}>{deleting ? "Удаляем…" : "Удалить"}</button>
+      </div>
+    </dialog>
   </div>;
 }
 

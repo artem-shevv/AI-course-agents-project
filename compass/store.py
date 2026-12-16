@@ -75,6 +75,15 @@ class Store:
             (conversation_id, account_id),
         )
 
+    async def delete_conversation(self, conversation_id: UUID, account_id: UUID) -> bool:
+        # Use the same lease predicate as claim: either the run starts or the deletion wins.
+        deleted = await self.one(
+            """DELETE FROM conversations WHERE id=%s AND account_id=%s
+            AND (run_id IS NULL OR run_expires_at<=now()) RETURNING id""",
+            (conversation_id, account_id),
+        )
+        return deleted is not None
+
     async def turns(self, conversation_id: UUID, account_id: UUID, limit: int = 100) -> list[dict]:
         rows = await self.read(
             """SELECT t.id, t.question, t.answer, t.places, t.steps, t.usage, t.created_at

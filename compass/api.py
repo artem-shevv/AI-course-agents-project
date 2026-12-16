@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerifyMismatchError
-from litestar import Litestar, Request, get, post
+from litestar import Litestar, Request, delete, get, post
 from litestar.datastructures import Cookie, State
 from litestar.exceptions import HTTPException
 from litestar.response import File, Response, ServerSentEvent, ServerSentEventMessage
@@ -186,6 +186,18 @@ async def get_conversation(conversation_id: UUID, request: Request) -> dict:
     return {"conversation": conversation, "turns": await store.turns(conversation_id, user["id"])}
 
 
+@delete("/api/conversations/{conversation_id:uuid}", status_code=200)
+async def remove_conversation(conversation_id: UUID, request: Request) -> dict:
+    same_origin(request)
+    user = await require_user(request)
+    store = request.app.state.store
+    if await store.delete_conversation(conversation_id, user["id"]):
+        return {"ok": True}
+    if not await store.conversation(conversation_id, user["id"]):
+        fail(404, "Диалог не найден.")
+    fail(409, "В этом диалоге ещё обрабатывается запрос. Остановите его или дождитесь ответа.")
+
+
 def sse(event: str, data: dict) -> ServerSentEventMessage:
     return ServerSentEventMessage(event=event, data=json.dumps(data, ensure_ascii=False, default=str))
 
@@ -193,7 +205,10 @@ def sse(event: str, data: dict) -> ServerSentEventMessage:
 async def stream_turn(state: State, conversation_id: UUID, user_id: UUID, data: Question, question: str):
     run_id = uuid4()
     if not await state.store.claim(conversation_id, user_id, run_id):
-        yield sse("error", {"message": "В этом диалоге уже обрабатывается запрос.", "code": "busy"})
+        if await state.store.conversation(conversation_id, user_id):
+            yield sse("error", {"message": "В этом диалоге уже обрабатывается запрос.", "code": "busy"})
+        else:
+            yield sse("error", {"message": "Диалог не найден.", "code": "not_found"})
         return
 
     queue: asyncio.Queue[tuple[str, dict]] = asyncio.Queue()
@@ -308,7 +323,7 @@ def create_app(settings: Settings | None = None, *, model=None, encoder=None) ->
         return File(index, media_type="text/html", content_disposition_type="inline")
 
     routes = [frontend, status, me, register, login, demo_login, logout,
-              list_conversations, new_conversation, get_conversation, ask]
+              list_conversations, new_conversation, get_conversation, remove_conversation, ask]
     assets = settings.frontend / "assets"
     if assets.is_dir():
         routes.append(create_static_files_router(path="/assets", directories=[assets], name="assets", include_in_schema=False))
