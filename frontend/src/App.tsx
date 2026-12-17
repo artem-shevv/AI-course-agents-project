@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ArrowUp, Check, ChevronDown, Compass, ExternalLink, History, LoaderCircle, LogOut, MapPin, MessageCircle, Plus, Search, Square, Trash2, Utensils } from "lucide-react";
-import { api, ask, HttpError, messageOf, type AppEvent, type CatalogStatus, type Conversation, type Place, type Step, type Turn } from "./api";
+import { api, ask, HttpError, messageOf, type AppEvent, type CatalogStatus, type Conversation, type Place, type PlaceMatch, type Step, type Turn } from "./api";
 import { CityMap } from "./Map";
 
 const EMPTY: Place[] = [];
@@ -14,7 +14,10 @@ const KINDS: Record<string, string> = {
   supermarket: "Супермаркет", convenience: "Магазин", outpost: "Пункт выдачи", bank: "Банк",
   school: "Школа", kindergarten: "Детский сад", playground: "Площадка", park: "Парк", fuel: "АЗС",
 };
-const MATCH: Record<string, string> = { name: "Похожее название", tags: "Совпадение в тегах", cuisine: "Подходящая кухня", semantic: "Похоже по смыслу" };
+const MATCH: Record<PlaceMatch, string> = {
+  name: "По названию или бренду", description: "По описанию", cuisine: "По тегу кухни",
+  semantic: "Векторное совпадение", tags: "Текстовое совпадение",
+};
 const placeTitle = (place: Place) => place.name || place.brand || KINDS[place.kind] || "Место без названия";
 
 function Brand() {
@@ -91,17 +94,21 @@ function Steps({ steps, status, running }: { steps: Step[]; status?: string; run
 
 function PlaceCard({ place, index, active, onSelect }: { place: Place; index: number; active: boolean; onSelect: () => void }) {
   const address = [place.street, place.housenumber].filter(Boolean).join(", ");
+  const legacy: PlaceMatch[] = place.match ? [place.match] : [];
+  if (place.semantic && place.match !== "semantic") legacy.push("semantic");
+  const matches = place.matches ?? legacy;
   return <article className={`place-card ${active ? "active" : ""}`}>
     <button className="place-select" type="button" onClick={onSelect} aria-pressed={active}>
       <span className="place-number">{index + 1}</span>
       <span className="place-copy"><strong>{placeTitle(place)}</strong><small>{address || KINDS[place.kind] || "Адрес не указан"}
         {place.distance_m != null && ` · ${new Intl.NumberFormat("ru").format(place.distance_m)} м`}</small></span>
     </button>
-    {(place.match || place.cuisine || place.opening_hours) && <div className="place-evidence">
-      {place.match && <span className="match">{MATCH[place.match]}</span>}
+    {(matches.length > 0 || place.cuisine || place.opening_hours) && <div className="place-evidence">
+      {matches.map(match => <span className="match" key={match}>{MATCH[match]}</span>)}
       {place.cuisine && <span title="Кухня по данным OpenStreetMap">{place.cuisine}</span>}
       {place.opening_hours && <span title="Часы в снимке OpenStreetMap">{place.opening_hours}</span>}
     </div>}
+    {matches.includes("description") && place.description && <p className="place-description">OSM: {place.description}</p>}
     <a className="osm-link" href={`https://www.openstreetmap.org/${place.osm_type}/${place.osm_id}`}
       target="_blank" rel="noreferrer" aria-label="Открыть объект в OpenStreetMap"><ExternalLink size={15} /></a>
   </article>;
@@ -363,7 +370,7 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
           {places.length ? <>
             <p className="results-note">Выберите карточку, чтобы уточнить о месте в чате.</p>
             {places.map((place, index) => <PlaceCard key={place.id} place={place} index={index} active={selected === place.id} onSelect={() => setSelected(place.id)} />)}
-            {places.some(place => place.match) && <p className="results-note">Совпадение не подтверждает наличие блюда в меню.</p>}
+            {places.some(place => place.match) && <p className="results-note">Меню не индексируется. Совпадение не подтверждает наличие блюда.</p>}
           </> : <p className="results-note">Задайте вопрос — здесь появятся места из ответа агента.</p>}
         </div>
       </section>

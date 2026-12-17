@@ -34,9 +34,12 @@ KINDS = (
     "outpost", "bank", "school", "kindergarten", "playground", "park", "fuel",
 )
 SearchMode = Literal["lexical", "semantic", "hybrid"]
+TEXT_FLOOR = 0.40
+STRONG_TEXT = 0.70
 DISH_HINTS = (
     (re.compile(r"\b(?:хинкал|хачапур|чахохбил)"), ("грузинская",)),
     (re.compile(r"\b(?:ролл|суши|сашими)"), ("суши", "японская")),
+    (re.compile(r"\b(?:шаурм|шаверм|донер|денер)"), ("кебаб и шашлык",)),
 )
 
 
@@ -250,26 +253,33 @@ class Catalog:
 
         distance = DISTANCE if lat is not None else "NULL::integer"
         coordinates = (lat, lat, lon) if lat is not None else ()
+        tag_hints = list(cuisine_hints) if mode == "hybrid" else []
         candidates = await self.store.read(
-            f"""WITH candidates AS (
-              SELECT {COLUMNS}, search_text, embedding, {distance} AS distance_m
+            f"""WITH params AS (SELECT %s::text AS query, %s::text[] AS hints), candidates AS (
+              SELECT {COLUMNS}, embedding, {distance} AS distance_m
               FROM places WHERE kind=ANY(%s) AND search_text<>''
-            ), scored AS (
+            ), signals AS (
               SELECT {COLUMNS}, distance_m,
-                word_similarity(%s, replace(lower(coalesce(name, '')), 'ё', 'е')) AS name_match,
-                CASE WHEN %s THEN greatest(
-                    word_similarity(%s, search_text),
-                    word_similarity(%s, replace(lower(coalesce(name, '')), 'ё', 'е'))
-                ) ELSE 0 END AS lexical,
+                greatest(
+                  word_similarity(query, replace(lower(coalesce(name, '')), 'ё', 'е')),
+                  word_similarity(query, replace(lower(coalesce(brand, '')), 'ё', 'е'))
+                ) AS name_match,
+                word_similarity(query, replace(lower(coalesce(description, '')), 'ё', 'е')) AS description_match,
+                word_similarity(query, replace(lower(coalesce(cuisine, '')), 'ё', 'е')) AS cuisine_match,
+                string_to_array(coalesce(cuisine, ''), ', ') && hints AS cuisine_hint,
                 1 - (embedding <=> %s::vector) AS semantic
-              FROM candidates WHERE (%s::integer IS NULL OR distance_m<=%s)
+              FROM candidates CROSS JOIN params WHERE (%s::integer IS NULL OR distance_m<=%s)
+            ), scored AS (
+              SELECT *, greatest(name_match, description_match, cuisine_match) AS lexical FROM signals
             )
-            SELECT * FROM scored WHERE lexical>=0.28 OR semantic>=0.76
+            SELECT * FROM scored WHERE (%s AND lexical >= %s) OR semantic>=0.76 OR cuisine_hint
             ORDER BY id""",
-            (*coordinates, list(FOOD), query, mode != "semantic", query, query, embedding, radius_m, radius_m),
+            (query, tag_hints, *coordinates, list(FOOD), embedding, radius_m, radius_m,
+             mode != "semantic", TEXT_FLOOR),
         )
         lexical = sorted(
-            (row for row in candidates if row["lexical"] >= 0.28), key=lambda row: (-row["lexical"], row["id"]),
+            (row for row in candidates if mode != "semantic" and row["lexical"] >= TEXT_FLOOR),
+            key=lambda row: (-row["lexical"], row["id"]),
         )[:25]
         semantic = sorted(
             (row for row in candidates if (row["semantic"] or 0) >= 0.76),
@@ -282,7 +292,7 @@ class Catalog:
         cuisine = {
             row["id"]: next((index for index, tag in enumerate(cuisine_hints)
                              if tag in (row["cuisine"] or "").split(", ")), None)
-            for row in candidates if mode == "hybrid" and cuisine_hints
+            for row in candidates if row["cuisine_hint"]
         }
         ranks = {
             "lexical": {row["id"]: i for i, row in enumerate(lexical, 1)},
@@ -295,16 +305,34 @@ class Catalog:
             cuisine_rank = cuisine.get(row["id"])
             lexical_score = 1.25 / (15 + lexical_rank) if lexical_rank else 0
             semantic_score = 1 / (15 + semantic_rank) if semantic_rank else 0
-            name_bonus = 0.04 if lexical_rank and row["name_match"] >= 0.7 else 0
+            name_bonus = 0.04 if lexical_rank and row["name_match"] >= STRONG_TEXT else 0
             cuisine_bonus = 0.1 / (1 + cuisine_rank) if cuisine_rank is not None else 0
             anonymous_penalty = 0 if row["name"] or row["brand"] else 0.035
             return lexical_score + semantic_score + name_bonus + cuisine_bonus - anonymous_penalty
 
-        ranked = sorted({row["id"]: row for row in lexical + semantic}.values(), key=lambda row: (-score(row), row["id"]))
-        return [
-            {**{key: row[key] for key in COLUMNS.split(", ")}, "distance_m": row["distance_m"],
-             "match": ("name" if row["name_match"] >= 0.28 else "tags") if row["id"] in ranks["lexical"]
-             else ("cuisine" if cuisine.get(row["id"]) is not None else "semantic"),
-             "semantic": row["id"] in ranks["semantic"]}
-            for row in ranked[:max(1, min(8, limit))]
-        ]
+        def direct_text(row: dict) -> bool:
+            return mode == "hybrid" and max(row["name_match"], row["description_match"]) >= STRONG_TEXT
+
+        def ordering(row: dict) -> tuple:
+            direct = direct_text(row)
+            distance_m = row["distance_m"] or 0
+            return (not direct, distance_m if direct else 0, -score(row), distance_m, row["id"])
+
+        tagged = [row for row in candidates if row["cuisine_hint"]]
+        # If a known dish has strong text hits, don't pad the list with uncorroborated vector guesses.
+        explicit_dish = tag_hints and any(direct_text(row) for row in lexical)
+        pool = lexical + tagged if explicit_dish else lexical + tagged + semantic
+        ranked = sorted({row["id"]: row for row in pool}.values(), key=ordering)
+        results = []
+        for row in ranked[:max(1, min(8, limit))]:
+            matches = []
+            if mode != "semantic":
+                for field in ("name", "description", "cuisine"):
+                    if row[f"{field}_match"] >= TEXT_FLOOR or (field == "cuisine" and row["cuisine_hint"]):
+                        matches.append(field)
+            is_semantic = row["id"] in ranks["semantic"]
+            if is_semantic:
+                matches.append("semantic")
+            results.append({**{key: row[key] for key in COLUMNS.split(", ")}, "distance_m": row["distance_m"],
+                            "match": matches[0], "matches": matches, "semantic": is_semantic})
+        return results

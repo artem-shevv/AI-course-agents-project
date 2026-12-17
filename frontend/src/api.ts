@@ -1,8 +1,10 @@
+export type PlaceMatch = "name" | "description" | "tags" | "cuisine" | "semantic";
+
 export type Place = {
   id: number; osm_type: string; osm_id: number; kind: string; name: string | null; brand: string | null;
   street: string | null; housenumber: string | null; cuisine: string | null; description: string | null;
   opening_hours: string | null; lat: number; lon: number; distance_m?: number | null;
-  match?: "name" | "tags" | "cuisine" | "semantic"; semantic?: boolean;
+  match?: PlaceMatch; matches?: PlaceMatch[]; semantic?: boolean;
 };
 export type Step = { id: number; tool: string; label: string; status?: "ok" | "error"; detail?: string };
 export type Turn = { id: string; question: string; answer: string; places: Place[]; steps: Step[] };

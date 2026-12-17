@@ -141,6 +141,16 @@ async def test_real_adk_stream_context_and_tenant_isolation():
                 food = await catalog.search("пельмени", mode="lexical", lat=point["lat"], lon=point["lon"], radius_m=1500)
                 assert food and all(place["distance_m"] <= 1500 for place in food)
 
+                screenshot_origin, = await catalog.geocode("улица Текучёва", "145")
+                shawarma = await catalog.search("шаурма", lat=screenshot_origin["lat"], lon=screenshot_origin["lon"], limit=8)
+                assert shawarma[0]["name"] == "Шаурма Маркет"
+                assert {"name", "cuisine"} <= set(shawarma[0]["matches"])
+                assert not any("Булкинъ" in (row["name"] or "") for row in shawarma)
+                rolls = await catalog.search("роллы", limit=5)
+                description_match = next(row for row in rolls if row["name"] == "Силла" and row["description"])
+                assert description_match["matches"][0] == "description"
+                assert any(row["match"] == "cuisine" for row in rolls)
+
                 missing = events(await a.post(f"{path}/{chat_a}/ask", headers=auth_a, json={
                     "question": "Ворошиловский проспект, 82/998",
                 }))
