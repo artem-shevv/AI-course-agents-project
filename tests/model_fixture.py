@@ -12,8 +12,8 @@ class ModelFixture(BaseHTTPRequestHandler):
         demand = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert self.path == "/v1/chat/completions"
         assert demand["model"] == "test-model"
-        assert demand["provider"]["allow_fallbacks"] is False
-        assert demand["provider"]["only"] == ["test-route"]
+        assert demand["provider"] == {"only": ["test-route"], "order": ["test-route"], "allow_fallbacks": False}
+        assert "models" not in demand
         last = demand["messages"][-1]
         original = next(row for row in demand["messages"] if row["role"] == "user")
         repeat = json.loads(original["content"])["question"] == "Проверка повтора геокодирования"

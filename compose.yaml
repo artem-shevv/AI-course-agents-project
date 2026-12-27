@@ -27,7 +27,8 @@ services:
       MODEL_API_KEY: ${MODEL_API_KEY:-${API_KEY:-${OPENAI_API_KEY:-}}}
       MODEL_API_BASE: ${MODEL_API_BASE:-${BASE_URL:-${OPENAI_BASE_URL:-https://polza.ai/api/v1}}}
       MODEL_NAME: ${MODEL_NAME:-${MODEL:-deepseek/deepseek-v4-flash}}
-      MODEL_PROVIDER: ${MODEL_PROVIDER-${PROVIDER-streamlake/fp8}}
+      MODEL_PROVIDER: ${MODEL_PROVIDER-${PROVIDER-}}
+      MODEL_FALLBACKS: ${MODEL_FALLBACKS-}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
       HF_HOME: /models
       HF_HUB_DISABLE_XET: "1"

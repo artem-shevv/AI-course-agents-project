@@ -34,17 +34,30 @@ KINDS = (
     "outpost", "bank", "school", "kindergarten", "playground", "park", "fuel",
 )
 SearchMode = Literal["lexical", "semantic", "hybrid"]
+DEFAULT_FOOD_RADIUS_M = 1500
 TEXT_FLOOR = 0.40
 STRONG_TEXT = 0.70
 DISH_HINTS = (
-    (re.compile(r"\b(?:хинкал|хачапур|чахохбил)"), ("грузинская",)),
-    (re.compile(r"\b(?:ролл|суши|сашими)"), ("суши", "японская")),
-    (re.compile(r"\b(?:шаурм|шаверм|донер|денер)"), ("кебаб и шашлык",)),
+    (re.compile(r"\b(?:пельмен|пельмеш)"), ("пельмени и вареники",)),
+    (re.compile(r"\bхинкал"), ("грузинская",)),
+    (re.compile(r"\bхачапур"), ("грузинская",)),
+    (re.compile(r"\bчахохбил"), ("грузинская",)),
+    (re.compile(r"\bролл"), ("суши", "японская")),
+    (re.compile(r"\bсуши"), ("суши", "японская")),
+    (re.compile(r"\bсашими"), ("суши", "японская")),
+    (re.compile(r"\b(?:шаурм|шаверм)"), ("кебаб и шашлык",)),
+    (re.compile(r"\b(?:донер|денер)"), ("кебаб и шашлык",)),
 )
 
 
 def fold(value: str) -> str:
     return value.casefold().replace("ё", "е").strip()
+
+
+def dish_rule(query: str) -> tuple[tuple[re.Pattern[str], ...], tuple[str, ...]]:
+    text = fold(query)
+    rules = [(pattern, hints) for pattern, hints in DISH_HINTS if pattern.search(text)]
+    return tuple(pattern for pattern, _ in rules), tuple(dict.fromkeys(tag for _, hints in rules for tag in hints))
 
 
 def snapshot(raw: bytes) -> list[dict]:
@@ -240,13 +253,14 @@ class Catalog:
             raise ValueError("Запрос должен содержать не менее двух символов.")
         if lat is not None and lon is not None:
             require_point(lat, lon)
-            radius_m = radius_m if radius_m is not None else 1500
+            radius_m = radius_m if radius_m is not None else DEFAULT_FOOD_RADIUS_M
             if not 50 <= radius_m <= 20000:
                 raise ValueError("Радиус: от 50 до 20 000 метров.")
         elif lat is not None or lon is not None or radius_m is not None:
             raise ValueError("Для поиска по радиусу нужны широта и долгота.")
         embedding = None
-        cuisine_hints = next((hints for pattern, hints in DISH_HINTS if pattern.search(query)), ())
+        dish_patterns, cuisine_hints = dish_rule(query)
+        focused = mode == "hybrid" and bool(dish_patterns)
         if mode != "lexical":
             semantic_query = query if not cuisine_hints else f"{query}. Кухня: {', '.join(cuisine_hints)}"
             embedding = vector((await self.encoder.encode("query", [semantic_query]))[0])
@@ -310,7 +324,20 @@ class Catalog:
             anonymous_penalty = 0 if row["name"] or row["brand"] else 0.035
             return lexical_score + semantic_score + name_bonus + cuisine_bonus - anonymous_penalty
 
+        def field_match(row: dict, field: str) -> bool:
+            similarity = row[f"{field}_match"]
+            if not focused:
+                return similarity >= TEXT_FLOOR or (field == "cuisine" and row["cuisine_hint"])
+            if field == "cuisine":
+                return row["cuisine_hint"]
+            values = (row["name"], row["brand"]) if field == "name" else (row["description"],)
+            return similarity >= STRONG_TEXT or any(
+                pattern.search(fold(value)) for value in values if value for pattern in dish_patterns
+            )
+
         def direct_text(row: dict) -> bool:
+            if focused:
+                return field_match(row, "name") or field_match(row, "description")
             return mode == "hybrid" and max(row["name_match"], row["description_match"]) >= STRONG_TEXT
 
         def ordering(row: dict) -> tuple:
@@ -319,16 +346,20 @@ class Catalog:
             return (not direct, distance_m if direct else 0, -score(row), distance_m, row["id"])
 
         tagged = [row for row in candidates if row["cuisine_hint"]]
-        # If a known dish has strong text hits, don't pad the list with uncorroborated vector guesses.
-        explicit_dish = tag_hints and any(direct_text(row) for row in lexical)
-        pool = lexical + tagged if explicit_dish else lexical + tagged + semantic
-        ranked = sorted({row["id"]: row for row in pool}.values(), key=ordering)
+        if focused:
+            direct = [row for row in candidates if direct_text(row)]
+            related = sorted((row for row in tagged if not direct_text(row)), key=ordering)
+            # A cuisine tag suggests an alternative, not a match for the dish.
+            ranked = sorted(direct, key=ordering) + related[:max(0, 2 - len(direct))]
+        else:
+            pool = lexical + tagged + semantic
+            ranked = sorted({row["id"]: row for row in pool}.values(), key=ordering)
         results = []
         for row in ranked[:max(1, min(8, limit))]:
             matches = []
             if mode != "semantic":
                 for field in ("name", "description", "cuisine"):
-                    if row[f"{field}_match"] >= TEXT_FLOOR or (field == "cuisine" and row["cuisine_hint"]):
+                    if field_match(row, field):
                         matches.append(field)
             is_semantic = row["id"] in ranks["semantic"]
             if is_semantic:

@@ -10,6 +10,7 @@ import pytest
 from litestar.testing import AsyncTestClient
 
 from compass.addresses import house_key, nearby_request
+from compass.agent import ModelUnavailable, ToolTrace, food_answer, make_tools, model_for
 from compass.api import create_app
 from compass.catalog import SOURCE, snapshot
 from compass.config import Settings
@@ -51,6 +52,43 @@ def test_settings_accept_course_env_without_shadowing_it_with_empty_values(monke
     current = Settings()
     assert current.api_key == "new-test-key"
     assert current.provider == ""
+
+
+@pytest.mark.parametrize("provider", ["", "   "])
+def test_model_requires_an_explicit_provider(provider):
+    with pytest.raises(ModelUnavailable, match="MODEL_PROVIDER"):
+        model_for(Settings(api_key="test-key", provider=provider))
+
+
+@pytest.mark.parametrize(("question", "expected_radius"), [
+    ("хочу пельмени я на социалистической 151", 1500),
+    ("ищу пельмени в пределах 1,3 км", 1300),
+])
+async def test_food_results_exclude_generic_nearby_places(question, expected_radius):
+    from unittest.mock import AsyncMock
+
+    point = {"street": "Социалистическая улица", "housenumber": "151", "lat": 47.22, "lon": 39.73}
+    places = [
+        {"id": 2, "name": "Пельменная", "distance_m": 1280, "matches": ["name"]},
+        {"id": 3, "name": "Вареничная", "distance_m": 1140, "matches": ["cuisine"], "cuisine": "пельмени и вареники"},
+    ]
+    catalog = AsyncMock()
+    catalog.geocode.return_value = [point]
+    catalog.search.return_value = places
+    emitted = []
+    trace = ToolTrace(lambda kind, data: emitted.append((kind, data)), food_requested=True)
+    tools = {tool.__name__: tool for tool in make_tools(catalog, trace, [], question)}
+
+    assert (await tools["geocode"]("Социалистическая", "151"))["ok"]
+    assert not (await tools["nearby_at_address"]("Социалистическая", "151"))["ok"]
+    catalog.nearby.assert_not_awaited()
+    assert (await tools["search_food"]("пельмени"))["ok"]
+    catalog.search.assert_awaited_once_with("пельмени", 5, lat=47.22, lon=39.73, radius_m=expected_radius)
+    assert [event["places"] for kind, event in emitted if kind == "places"] == [places]
+    text = food_answer(*trace.food_search)
+    assert f"в радиусе {expected_radius} м" in text
+    assert text.index("Пельменная") < text.index("Подсказки по кухне") < text.index("Вареничная")
+    assert "наличие блюда не подтверждено" in text
 
 
 def events(response):
@@ -149,7 +187,9 @@ async def test_real_adk_stream_context_and_tenant_isolation():
                 rolls = await catalog.search("роллы", limit=5)
                 description_match = next(row for row in rolls if row["name"] == "Силла" and row["description"])
                 assert description_match["matches"][0] == "description"
-                assert any(row["match"] == "cuisine" for row in rolls)
+                assert all(row["match"] in {"name", "description"} for row in rolls)
+                tagged = await catalog.search("хинкали и хачапури")
+                assert tagged and all(row["match"] == "cuisine" for row in tagged)
 
                 missing = events(await a.post(f"{path}/{chat_a}/ask", headers=auth_a, json={
                     "question": "Ворошиловский проспект, 82/998",
@@ -205,3 +245,66 @@ async def test_real_adk_stream_context_and_tenant_isolation():
         await asyncio.to_thread(model_server.shutdown)
         model_server.server_close()
         thread.join(timeout=3)
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+async def test_fallback_is_explicit_and_stays_on_successful_route(monkeypatch, unavailable):
+    from types import SimpleNamespace
+
+    from google.adk.models.lite_llm import LiteLLMClient
+    from litellm.exceptions import AuthenticationError, ServiceUnavailableError
+
+    requests = []
+    error = ServiceUnavailableError if unavailable else AuthenticationError
+
+    async def send(self, model, messages, tools, **kwargs):
+        routing = kwargs["extra_body"]["provider"]
+        provider, = routing["only"]
+        assert routing["order"] == [provider] and routing["allow_fallbacks"] is False
+        requests.append((provider, model))
+        if provider == "primary/route":
+            raise error("test failure", llm_provider="openai", model=model)
+        return SimpleNamespace(provider=provider)
+
+    monkeypatch.setattr(LiteLLMClient, "acompletion", send)
+    model = model_for(Settings(
+        api_key="fixture-key", provider="primary/route", model="primary/model",
+        fallbacks="backup/route|backup/model,primary/route|primary/model",
+    ))
+    client = model.llm_client
+    if unavailable:
+        assert (await client.acompletion(model.model, [], None)).provider == "backup/route"
+        assert (await client.acompletion(model.model, [], None)).provider == "backup/route"
+        assert requests == [
+            ("primary/route", "openai/primary/model"),
+            ("backup/route", "openai/backup/model"),
+            ("backup/route", "openai/backup/model"),
+        ]
+    else:
+        with pytest.raises(AuthenticationError):
+            await client.acompletion(model.model, [], None)
+        assert requests == [("primary/route", "openai/primary/model")]
+
+
+@pytest.mark.parametrize(("reported", "accepted"), [
+    ("StreamLake", True), ("streamlake/fp8", True), (None, True),
+    ("streamlake/other", False), ("DeepInfra", False),
+])
+async def test_provider_display_name_is_allowed_but_a_different_route_is_rejected(monkeypatch, reported, accepted):
+    from types import SimpleNamespace
+
+    from google.adk.models.lite_llm import LiteLLMClient
+
+    async def send(self, **kwargs):
+        assert kwargs["extra_body"]["provider"] == {
+            "only": ["streamlake/fp8"], "order": ["streamlake/fp8"], "allow_fallbacks": False,
+        }
+        return SimpleNamespace(provider=reported)
+
+    monkeypatch.setattr(LiteLLMClient, "acompletion", send)
+    model = model_for(Settings(api_key="fixture-key", provider="streamlake/fp8", fallbacks=""))
+    if accepted:
+        assert (await model.llm_client.acompletion(model.model, [], None)).provider == reported
+    else:
+        with pytest.raises(ValueError, match="другого провайдера"):
+            await model.llm_client.acompletion(model.model, [], None)

@@ -122,7 +122,7 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
   const [turns, setTurns] = useState<Turn[]>([]);
   const [live, setLive] = useState<ActiveTurn | null>(null);
   const [question, setQuestion] = useState("");
-  const [error, setError] = useState("");
+  const [feedback, setFeedback] = useState<{ message: string; role: "status" | "alert" } | null>(null);
   const [selected, setSelected] = useState<number | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [opening, setOpening] = useState(true);
@@ -140,7 +140,7 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
 
   function handleError(reason: unknown) {
     if (reason instanceof HttpError && reason.status === 401) onLogout();
-    else setError(messageOf(reason));
+    else setFeedback({ message: messageOf(reason), role: "alert" });
   }
 
   useEffect(() => {
@@ -184,14 +184,14 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
   function showQuestion(text: string) { setQuestion(text); input.current?.focus(); }
 
   function newChat() {
-    setActive(null); setTurns([]); setSelected(null); setMapAnswer(null); setError(""); setQuestion(""); setHistoryOpen(false);
+    setActive(null); setTurns([]); setSelected(null); setMapAnswer(null); setFeedback(null); setQuestion(""); setHistoryOpen(false);
     localStorage.removeItem(storageKey);
     input.current?.focus();
   }
 
   async function selectConversation(id: string) {
     if (id === active) { setHistoryOpen(false); return; }
-    setOpening(true); setError("");
+    setOpening(true); setFeedback(null);
     try {
       const chat = await api<{ turns: Turn[] }>(`/conversations/${id}`);
       setActive(id); setTurns(chat.turns); setQuestion(""); setSelected(null); setMapAnswer(null); setHistoryOpen(false);
@@ -229,10 +229,10 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
   async function submit(event?: FormEvent) {
     event?.preventDefault();
     const text = question.trim();
-    if (!text || live || opening || controller.current || !catalog?.agent || catalog.catalog !== "ready") return;
+    if (!text || live || opening || controller.current) return;
     const abort = new AbortController();
     controller.current = abort;
-    setError(""); setQuestion(""); setMapAnswer(null);
+    setFeedback(null); setQuestion(""); setMapAnswer(null);
     setLive({ question: text, status: "Отправляю вопрос", steps: [], places: [] });
     let completed = false;
     let id = active;
@@ -263,15 +263,17 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
             completed = true;
             setTurns(list => [...list, event.data.turn]);
             break;
-          case "error":
-            setError(event.data.message);
+          case "error": {
+            const unavailable = ["model_unconfigured", "model_unavailable", "catalog_unavailable"].includes(event.data.code);
+            setFeedback({ message: event.data.message, role: unavailable ? "status" : "alert" });
             setQuestion(text);
             break;
+          }
         }
       });
       if (completed) setConversations(await api<Conversation[]>("/conversations"));
     } catch (reason) {
-      if (abort.signal.aborted) setError("Запрос остановлен.");
+      if (abort.signal.aborted) setFeedback({ message: "Запрос остановлен.", role: "status" });
       else handleError(reason);
       if (!completed) setQuestion(text);
     } finally { controller.current = null; setLive(null); }
@@ -293,11 +295,10 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
   const mapped = mapAnswer ? turns.find(turn => turn.id === mapAnswer) : latest;
   const places = live ? live.places : mapped?.places ?? EMPTY;
   const selectedPlace = places.find(place => place.id === selected);
-  const canSend = Boolean(catalog?.agent && catalog.catalog === "ready" && !opening);
   let readiness = "";
   if (catalog?.catalog === "failed") readiness = "Не удалось подготовить индекс мест. Проверьте журнал приложения.";
   else if (catalog?.catalog === "indexing") readiness = "Подготавливаем индекс мест. При первом запуске это может занять несколько минут.";
-  else if (catalog && !catalog.agent) readiness = "Для чата добавьте MODEL_API_KEY в .env и перезапустите приложение.";
+  else if (catalog && !catalog.agent) readiness = "Модель чата не подключена. Поиск по точному адресу доступен.";
   else if (!catalog) readiness = "Проверяем готовность поиска…";
 
   return <div className="shell">
@@ -347,8 +348,8 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
           <div ref={bottom} />
         </div>
         <div className="compose">
-          {readiness && <p className="notice" role="status">{readiness}</p>}
-          {error && <p className="notice" role="alert">{error}</p>}
+          {feedback ? <p className="notice" role={feedback.role}>{feedback.message}</p>
+            : readiness && <p className="notice" role="status">{readiness}</p>}
           {selectedPlace && <p className="selection">Выбрано: {placeTitle(selectedPlace)}
             <button type="button" onClick={() => setSelected(null)} aria-label="Убрать выбранное место">×</button></p>}
           <form onSubmit={submit} className="composer">
@@ -356,7 +357,7 @@ function Workspace({ username, onLogout }: { username: string; onLogout: () => v
               rows={2} maxLength={1600} placeholder="Например, где найти пельмени?" aria-label="Ваш вопрос" />
             {live
               ? <button className="send" type="button" onClick={() => controller.current?.abort()} title="Остановить поиск" aria-label="Остановить поиск"><Square size={17} fill="currentColor" /></button>
-              : <button className="send" type="submit" disabled={!canSend || !question.trim()} title="Отправить вопрос" aria-label="Отправить вопрос"><ArrowUp size={22} /></button>}
+              : <button className="send" type="submit" disabled={opening || !question.trim()} title="Отправить вопрос" aria-label="Отправить вопрос"><ArrowUp size={22} /></button>}
           </form>
           <p className="compose-note">Enter — отправить · Shift+Enter — новая строка</p>
         </div>

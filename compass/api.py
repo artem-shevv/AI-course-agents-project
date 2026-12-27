@@ -16,10 +16,11 @@ from litestar.datastructures import Cookie, State
 from litestar.exceptions import HTTPException
 from litestar.response import File, Response, ServerSentEvent, ServerSentEventMessage
 from litestar.static_files import create_static_files_router
+from litellm.exceptions import ServiceUnavailableError
 from pydantic import BaseModel, Field
 
 from .addresses import index_addresses
-from .agent import ask_agent, model_for
+from .agent import ModelUnavailable, ask_agent, model_for
 from .catalog import Catalog, Encoder, index_snapshot
 from .config import RUN_SECONDS, SESSION_DAYS, Settings
 from .store import Store
@@ -160,7 +161,7 @@ async def me(request: Request) -> dict:
 @get("/api/status")
 async def status(request: Request) -> dict:
     state = request.app.state
-    return {"catalog": state.catalog_status, "agent": state.model is not None, **state.catalog_counts}
+    return {"catalog": state.catalog_status, "agent": state.agent_available, **state.catalog_counts}
 
 
 @get("/api/conversations")
@@ -203,6 +204,15 @@ def sse(event: str, data: dict) -> ServerSentEventMessage:
 
 
 async def stream_turn(state: State, conversation_id: UUID, user_id: UUID, data: Question, question: str):
+    if state.catalog_status != "ready":
+        message = (
+            "Каталог ещё готовится. Попробуйте отправить вопрос чуть позже."
+            if state.catalog_status == "indexing"
+            else "Каталог сейчас недоступен. Не удалось подготовить индекс мест."
+        )
+        yield sse("error", {"code": "catalog_unavailable", "message": message})
+        return
+
     run_id = uuid4()
     if not await state.store.claim(conversation_id, user_id, run_id):
         if await state.store.conversation(conversation_id, user_id):
@@ -221,9 +231,28 @@ async def stream_turn(state: State, conversation_id: UUID, user_id: UUID, data: 
             async with asyncio.timeout(RUN_SECONDS):
                 async with state.agent_slots:
                     history = await state.store.turns(conversation_id, user_id, limit=20)
-                    result = await ask_agent(state.model, state.catalog, user_id, question, history, data.selected_place, emit)
+                    model = state.model
+                    if model is None and state.agent_available:
+                        model = model_for(state.settings, emit)
+                    result = await ask_agent(model, state.catalog, user_id, question, history, data.selected_place, emit)
                     turn = await state.store.finish(conversation_id, run_id, question, result)
             emit("final", {"turn": turn})
+        except ModelUnavailable:
+            message = (
+                "Провайдер модели не указан. Запрос к модели не отправлен."
+                if state.settings.api_key and not state.settings.provider
+                else "Модель чата не подключена."
+            )
+            emit("error", {
+                "code": "model_unconfigured",
+                "message": message + " Поиск рядом с точным адресом доступен.",
+            })
+        except ServiceUnavailableError:
+            LOG.warning("Model service unavailable for agent run %s", run_id)
+            emit("error", {
+                "code": "model_unavailable",
+                "message": "Пары модели и провайдера из настроек недоступны. Можно отправить точный адрес.",
+            })
         except TimeoutError:
             emit("error", {"code": "timeout", "message": "Поиск занял слишком много времени. Попробуйте ещё раз."})
         except Exception as exc:
@@ -265,10 +294,6 @@ async def ask(conversation_id: UUID, data: Question, request: Request) -> Server
     state = request.app.state
     if not await state.store.conversation(conversation_id, user["id"]):
         fail(404, "Диалог не найден.")
-    if state.model is None:
-        fail(503, "Модель не настроена: добавьте MODEL_API_KEY в .env и перезапустите приложение.")
-    if state.catalog_status != "ready":
-        fail(503, "Поиск пока недоступен. Дождитесь подготовки индекса.")
     return ServerSentEvent(
         stream_turn(state, conversation_id, user["id"], data, question),
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
@@ -286,7 +311,8 @@ def create_app(settings: Settings | None = None, *, model=None, encoder=None) ->
         await state.store.open()
         state.encoder = encoder or Encoder()
         state.catalog = Catalog(state.store, state.encoder)
-        state.model = model if model is not None else (model_for(settings) if settings.api_key else None)
+        state.model = model
+        state.agent_available = model is not None or bool(settings.api_key and settings.provider)
         state.auth_hits = defaultdict(deque)
         state.auth_slots = asyncio.Semaphore(3)
         state.agent_slots = asyncio.Semaphore(6)

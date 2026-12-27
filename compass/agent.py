@@ -4,19 +4,21 @@ from collections.abc import Awaitable, Callable
 from functools import lru_cache
 import json
 import logging
+import re
 from uuid import UUID, uuid4
 
 from google.adk.agents import Agent, RunConfig
 from google.adk.agents.invocation_context import LlmCallsLimitExceededError
 from google.adk.models.base_llm import BaseLlm
-from google.adk.models.lite_llm import LiteLlm
+from google.adk.models.lite_llm import LiteLLMClient, LiteLlm
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
+from litellm.exceptions import ServiceUnavailableError
 import tiktoken
 
 from .addresses import house_key, nearby_request, street_parts
-from .catalog import Catalog
+from .catalog import DEFAULT_FOOD_RADIUS_M, Catalog, dish_rule
 from .config import Settings
 
 Emit = Callable[[str, dict], None]
@@ -39,8 +41,10 @@ search_food: передай содержательную фразу без 'на
 на matches: название/бренд и описание — текстовые совпадения, кухня и вектор — только подсказки.
 Различай их в ответе, не обещай наличие блюда. Если результатов нет, предложи уточнить запрос.
 Для ближайших заведений от точного адреса используй nearby_at_address: kind='food' для кафе,
-ресторанов и быстрого питания вместе либо конкретная категория. Для конкретного блюда сначала
-geocode, затем search_food с полученными координатами. Передавай название улицы и номер дома,
+ресторанов и быстрого питания вместе либо конкретная категория. Для конкретного блюда не вызывай nearby_at_address, find_places или nearest_place для добавления других заведений.
+Если есть адрес, сначала вызови geocode, затем search_food с полученными координатами. Без явно заданного радиуса
+не придумывай ограничение — каталог проверит 1500 м. При «передумал, [другое блюдо]» замени блюдо, сохрани адрес.
+Передавай название улицы и номер дома,
 включая дробь, без подмены на соседний дом. Если точного адреса нет в снимке или он неоднозначен,
 не повторяй тот же поиск; попроси проверить адрес или прислать координаты. Расстояния по прямой.
 Для 'второй', 'его часы' и подобных уточнений используй упорядоченные карточки из контекста и
@@ -54,18 +58,59 @@ kindergarten, playground, park, fuel. Не выдавай часы из сним
 """.strip()
 
 
-def model_for(settings: Settings) -> BaseLlm:
-    options = {
-        "api_base": settings.api_base,
-        "api_key": settings.api_key,
-        "timeout": 35,
-        "num_retries": 0,
-    }
-    if settings.provider:
-        options["extra_body"] = {
-            "provider": {"only": [settings.provider], "order": [settings.provider], "allow_fallbacks": False},
-        }
-    return LiteLlm(model=f"openai/{settings.model.removeprefix('openai/')}", **options)
+class ModelUnavailable(RuntimeError):
+    """The request needs a language model, but none is configured."""
+
+
+class RouteClient(LiteLLMClient):
+    """Choose one configured route for each model call in a single turn."""
+
+    def __init__(self, routes: tuple[tuple[str, str], ...], emit: Emit | None):
+        self.routes = routes
+        self.emit = emit
+        self.index = 0
+
+    async def acompletion(self, model, messages, tools, **kwargs):
+        while True:
+            provider, model = self.routes[self.index]
+            try:
+                result = await super().acompletion(
+                    model=f"openai/{model.removeprefix('openai/')}", messages=messages, tools=tools,
+                    extra_body={"provider": {"only": [provider], "order": [provider], "allow_fallbacks": False}},
+                    **kwargs,
+                )
+            except ServiceUnavailableError:
+                if self.index + 1 == len(self.routes):
+                    raise
+                self.index += 1
+                next_provider, next_model = self.routes[self.index]
+                if self.emit:
+                    self.emit("status", {
+                        "label": f"{provider} / {model}: HTTP 503. Пробую {next_provider} / {next_model} из настроек.",
+                    })
+                continue
+            actual_provider = getattr(result, "provider", None)
+            # Polza can report a provider display name (e.g. StreamLake) rather
+            # than an endpoint ID (streamlake/fp8). The request remains pinned.
+            if actual_provider is not None and not (
+                isinstance(actual_provider, str)
+                and actual_provider.strip().casefold() in {provider.casefold(), provider.split("/", 1)[0].casefold()}
+            ):
+                raise ValueError("Ответ от другого провайдера не использован")
+            return result
+
+
+def model_for(settings: Settings, emit: Emit | None = None) -> BaseLlm:
+    if not settings.provider.strip():
+        raise ModelUnavailable("MODEL_PROVIDER must be set")
+    return LiteLlm(
+        model=f"openai/{settings.model.removeprefix('openai/')}",
+        api_base=settings.api_base,
+        api_key=settings.api_key,
+        timeout=35,
+        num_retries=0,
+        llm_client=RouteClient(settings.model_routes, emit),
+    )
 
 
 @lru_cache(maxsize=1)
@@ -98,8 +143,10 @@ def conversation_context(history: list[dict], selected: int | None) -> tuple[dic
 
 
 class ToolTrace:
-    def __init__(self, emit: Emit):
+    def __init__(self, emit: Emit, *, food_requested: bool = False):
         self.emit = emit
+        self.food_requested = food_requested
+        self.food_search: tuple[str, dict, dict | None] | None = None
         self.steps: list[dict] = []
         self.places: dict[int, dict] = {}
         self.addresses: dict[tuple, dict] = {}
@@ -127,7 +174,9 @@ class ToolTrace:
         quantity = len(result) if isinstance(result, list) else result
         step.update(status="ok", detail=f"Найдено: {quantity}" if quantity else "В снимке ничего не найдено")
         self.emit("tool_end", dict(step))
-        if show_places and result:
+        if name == "search_food":
+            self.places = {}
+        if show_places and (name == "search_food" or (result and self.food_search is None)):
             for place in result:
                 past = self.places.get(place["id"], {})
                 self.places[place["id"]] = {**past, **place}
@@ -184,16 +233,75 @@ def address_answer(result: dict) -> str:
     return f"Ближайшие места к адресу «{address}»:\n" + "\n".join(lines) + "\nРасстояния по прямой."
 
 
-def make_tools(catalog: Catalog, trace: ToolTrace, previous: list[int]) -> list:
+def food_evidence(place: dict) -> int:
+    matches = place.get("matches", [])
+    if "name" in matches or "description" in matches:
+        return 0
+    return 1 if "cuisine" in matches else 2
+
+
+def food_answer(query: str, search: dict, origin: dict | None) -> str:
+    if not search["ok"]:
+        return search["error"]
+    radius = search.get("radius_m")
+    scope = " по снимку Ростова-на-Дону"
+    if radius is not None:
+        location = f"адреса «{origin['street']}, {origin['housenumber']}»" if origin else "указанной точки"
+        scope = f" в радиусе {radius} м от {location}"
+    if not search["result"]:
+        return f"По запросу «{query}»{scope} подходящих совпадений нет. Меню в снимке не проверяется."
+    lines = [f"По запросу «{query}»{scope}:"]
+    headings = ("Совпадения в названии или описании", "Подсказки по кухне", "Смысловые подсказки")
+    previous = None
+    for number, place in enumerate(search["result"], 1):
+        evidence = food_evidence(place)
+        if evidence != previous:
+            lines.append(f"\n{headings[evidence]}:")
+            previous = evidence
+        name = place["name"] or place["brand"] or "Место без названия"
+        detail = f" — {place['distance_m']} м" if place.get("distance_m") is not None else ""
+        if evidence == 1 and place.get("cuisine"):
+            detail += f" · кухня: {place['cuisine']}"
+        lines.append(f"{number}. {name}{detail}")
+    lines.append("\nМеню в снимке нет; наличие блюда не подтверждено.")
+    return "\n".join(lines)
+
+
+def make_tools(catalog: Catalog, trace: ToolTrace, previous: list[int], question: str = "") -> list:
+    radius = re.search(r"(?<![\d/])(\d{1,5}(?:[.,]\d{1,3})?)\s*(км|километр\w*|метр\w*|м)\b", question, re.I)
+    requested_radius = None
+    if radius:
+        unit = 1000 if radius.group(2).casefold().startswith(("км", "кило")) else 1
+        requested_radius = round(float(radius.group(1).replace(",", ".")) * unit)
+
     async def search_food(query: str, limit: int = 5, lat: float | None = None,
-                          lon: float | None = None, radius_m: int | None = None) -> dict:
-        """Найди заведения по блюду, кухне, описанию или примерному названию. lat/lon необязательны, radius_m в метрах."""
-        return await trace.call("search_food", lambda: catalog.search(
-            query, limit, lat=lat, lon=lon, radius_m=radius_m,
-        ), show_places=True)
+                          lon: float | None = None) -> dict:
+        """Поиск по блюду, кухне или названию. При адресе используй lat/lon; радиус берётся из сообщения."""
+        origins = [entry["result"][0] for entry in trace.addresses.values()
+                   if entry["ok"] and not entry["address_note"]]
+        if len(origins) == 1 and lat is None and lon is None:
+            lat, lon = origins[0]["lat"], origins[0]["lon"]
+        origin = next((point for point in origins if lat is not None and lon is not None
+                       and abs(point["lat"] - lat) < 0.0001 and abs(point["lon"] - lon) < 0.0001), None)
+
+        # Use the same explicit radius for the catalog query and the user's summary.
+        radius_m = None
+        if lat is not None and lon is not None:
+            radius_m = requested_radius if requested_radius is not None else DEFAULT_FOOD_RADIUS_M
+
+        async def search():
+            rows = await catalog.search(query, limit, lat=lat, lon=lon, radius_m=radius_m)
+            return sorted(rows, key=food_evidence)
+
+        result = await trace.call("search_food", search, show_places=True)
+        if result["ok"] or trace.food_search is None:
+            trace.food_search = (query, {**result, "radius_m": radius_m}, origin)
+        return result
 
     async def find_places(kind: str, street: str = "", brand: str = "", limit: int = 5) -> dict:
         """Список объектов заданной категории. street и brand — подстроки; не для поиска по блюду."""
+        if kind in {"food", "cafe", "restaurant", "fast_food"} and (trace.food_requested or trace.food_search):
+            return {"ok": False, "error": "Для запроса блюда используй только результаты search_food."}
         return await trace.call("find_places", lambda: catalog.find(kind, street, brand, limit), show_places=True)
 
     async def count_places(kind: str, street: str = "", only_24_7: bool = False) -> dict:
@@ -207,6 +315,8 @@ def make_tools(catalog: Catalog, trace: ToolTrace, previous: list[int]) -> list:
     async def nearby_at_address(street: str, housenumber: str, kind: str = "food",
                                 radius_m: int = 1000, limit: int = 5) -> dict:
         """Ближайшие места от точного дома. food: кафе, рестораны и быстрое питание вместе. Радиус в метрах."""
+        if kind in {"food", "cafe", "restaurant", "fast_food"} and (trace.food_requested or trace.food_search):
+            return {"ok": False, "error": "Для блюда сначала вызови geocode, затем search_food. Общий список не нужен."}
         return await resolve_nearby(catalog, trace, street, housenumber, kind, radius_m, limit)
 
     async def nearest_place(lat: float, lon: float, kind: str = "restaurant", only_previous: bool = False) -> dict:
@@ -224,21 +334,24 @@ def make_tools(catalog: Catalog, trace: ToolTrace, previous: list[int]) -> list:
 
 
 async def ask_agent(
-    model: BaseLlm, catalog: Catalog, user_id: UUID, question: str, history: list[dict],
+    model: BaseLlm | None, catalog: Catalog, user_id: UUID, question: str, history: list[dict],
     selected: int | None, emit: Emit,
 ) -> dict:
-    trace = ToolTrace(emit)
+    trace = ToolTrace(emit, food_requested=bool(dish_rule(question)[0]))
     usage = {"input_tokens": 0, "output_tokens": 0}
     emit("status", {"label": "Обрабатываю вопрос"})
-    direct = nearby_request(question)
+    direct = None if trace.food_requested else nearby_request(question)
     if direct is not None:
         result = await resolve_nearby(catalog, trace, direct.street, direct.house, direct.kind, 1000, 5)
         return {"answer": address_answer(result), "places": list(trace.places.values()), "steps": trace.steps, "usage": usage}
 
+    if model is None:
+        raise ModelUnavailable
+
     context, previous = await asyncio.to_thread(conversation_context, history, selected)
     agent = Agent(
         name="don_compass", model=model, instruction=INSTRUCTIONS,
-        tools=make_tools(catalog, trace, previous),
+        tools=make_tools(catalog, trace, previous, question),
         generate_content_config=types.GenerateContentConfig(max_output_tokens=1200),
     )
     service = InMemorySessionService()
@@ -263,6 +376,8 @@ async def ask_agent(
                 answer = "\n".join(part.text for part in event.content.parts or [] if part.text and not part.thought).strip()
     except LlmCallsLimitExceededError:
         LOG.info("ADK hit its call limit after %d tool steps", len(trace.steps))
+    if trace.food_search is not None:
+        answer = food_answer(*trace.food_search)
     if not answer:
         if trace.places:
             answer = "Показываю найденные места на карте. Развёрнутый ответ не удалось завершить."
