@@ -9,7 +9,7 @@ import httpx
 import pytest
 from litestar.testing import AsyncTestClient
 
-from compass.addresses import house_key, nearby_request, stated_address
+from compass.addresses import house_key, nearby_request, stated_address, street_variants
 from compass.agent import ModelUnavailable, ToolTrace, food_answer, make_tools, model_for
 from compass.api import create_app
 from compass.catalog import SOURCE, snapshot
@@ -40,6 +40,9 @@ def test_explicit_food_location_preserves_building_and_corner_number():
         "Ворошиловском проспекте", "16/71",
     )
     assert house_key("4 стр. 3") == house_key("4 с3") != house_key("4")
+    for location in ("я у себя на", "я на"):
+        assert stated_address(f"хочу шаурмы поесть, {location} 2-й баррикадной 4с3") == ("2-й баррикадной", "4с3")
+    assert "2-я баррикадная" in street_variants("2-й баррикадной")
 
 
 def test_settings_accept_course_env_without_shadowing_it_with_empty_values(monkeypatch):
@@ -212,6 +215,17 @@ async def test_real_adk_stream_context_and_tenant_isolation():
                     "geocode", "search_food",
                 ]
                 assert not await catalog.geocode("Ворошиловский проспект", "16/998")
+                for location in ("я у себя на", "я на"):
+                    address_check = events(await a.post(request_path, headers=auth_a, json={
+                        "question": f"хочу шаурмы поесть, {location} 2-й баррикадной 4с3",
+                    }))
+                    assert address_check[-1][0] == "final"
+                    turn = address_check[-1][1]["turn"]
+                    assert "2-я Баррикадная улица, 4 с3" in turn["answer"]
+                    assert turn["usage"] == {"input_tokens": 0, "output_tokens": 0}
+                    assert [payload["tool"] for kind, payload in address_check if kind == "tool_start"] == [
+                        "geocode", "search_food",
+                    ]
                 assert (await a.delete(f"{path}/{chat}", headers=auth_a)).status_code == 200
 
                 screenshot_origin, = await catalog.geocode("улица Текучёва", "145")

@@ -27,7 +27,10 @@ HOUSE = re.compile(
     r"(\d+[а-яa-z]?(?:\s*[/\-]\s*\d+[а-яa-z]?|[\s,]*(?:к(?:орп(?:ус)?)?\.?|с(?:тр(?:оение)?)?\.?)\s*\d+[а-яa-z]?)?)$",
     re.I,
 )
-LOCATION = re.compile(r"\b(?:я\s+(?:сейчас\s+)?(?:на|у|в)|нахожусь\s+(?:на|у|в)|рядом\s+с|возле|около)\s+", re.I)
+LOCATION = re.compile(
+    r"\b(?:(?:я\s+(?:сейчас\s+)?|нахожусь\s+)(?:у\s+себя\s+)?(?:на|у|в)|рядом\s+с|возле|около)\s+",
+    re.I,
+)
 NEARBY_PREFIX = re.compile(
     r"^(?:(?:найди(?:те)?|покажи(?:те)?|подскажи(?:те)?|где|как(?:ие|ая|ой|ое|ую)|что|есть|"
     r"находится|находятся|ближайш\w*|рядом|возле|около|по|адрес(?:у|ом)?|с|к|у|от|на|в|"
@@ -59,9 +62,10 @@ def street_variants(key: str) -> list[str]:
         if key.endswith(suffix):
             variants.append(key[:-len(suffix)] + replacement)
             break
-    if re.match(r"^\d+ ", key):
-        # In colloquial addresses «2 Баррикадная» omits the ordinal suffix.
-        variants.extend([re.sub(r"^(\d+) ", r"\1-я ", entry) for entry in list(variants)])
+    ordinal = re.match(r"^(\d+)(?:-й)? ", key)
+    if ordinal:
+        # «2 Баррикадная» and «2-й Баррикадной» may refer to «2-я Баррикадная».
+        variants.extend(f"{ordinal.group(1)}-я {entry[ordinal.end():]}" for entry in variants[:])
     return variants
 
 
