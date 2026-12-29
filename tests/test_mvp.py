@@ -9,7 +9,7 @@ import httpx
 import pytest
 from litestar.testing import AsyncTestClient
 
-from compass.addresses import house_key, nearby_request, stated_address, street_variants
+from compass.addresses import count_nearby_request, house_key, nearby_request, stated_address, street_variants
 from compass.agent import ModelUnavailable, ToolTrace, food_answer, make_tools, model_for
 from compass.api import create_app
 from compass.catalog import SOURCE, snapshot
@@ -43,6 +43,17 @@ def test_explicit_food_location_preserves_building_and_corner_number():
     for location in ("я у себя на", "я на"):
         assert stated_address(f"хочу шаурмы поесть, {location} 2-й баррикадной 4с3") == ("2-й баррикадной", "4с3")
     assert "2-я баррикадная" in street_variants("2-й баррикадной")
+    parsed, noun, only_24_7 = count_nearby_request(
+        "колько аптек в радиусе 5 километров от меня, если я на мильчакова 8а"
+    )
+    assert (parsed.street, parsed.house, parsed.kind, noun, only_24_7) == (
+        "мильчакова", "8а", "pharmacy", "аптек", False,
+    )
+    parsed, noun, only_24_7 = count_nearby_request("сколько круглосуточных аптек рядом с 2-й баррикадной 4")
+    assert (parsed.street, parsed.house, parsed.kind, noun, only_24_7) == (
+        "2-й баррикадной", "4", "pharmacy", "аптек", True,
+    )
+    assert street_variants("большой садовой") == ["большой садовой", "большая садовая"]
 
 
 def test_settings_accept_course_env_without_shadowing_it_with_empty_values(monkeypatch):
@@ -188,6 +199,25 @@ async def test_real_adk_stream_context_and_tenant_isolation():
                 point, = await catalog.geocode("Ворошиловский проспект", "82/4")
                 pharmacy, = await catalog.nearest(point["lat"], point["lon"], "pharmacy")
                 assert pharmacy["distance_m"] >= 0
+                count = events(await a.post(f"{path}/{chat_a}/ask", headers=auth_a, json={
+                    "question": "колько аптек в радиусе 5 километров от меня, если я на мильчакова 8а",
+                }))
+                assert count[-1][0] == "final"
+                counted = count[-1][1]["turn"]
+                assert "5000 м" in counted["answer"] and "аптек: 79" in counted["answer"]
+                assert counted["usage"]["input_tokens"] == 0
+                assert [payload["tool"] for kind, payload in count if kind == "tool_start"] == [
+                    "geocode", "count_places",
+                ]
+                for question, radius, total in (
+                    ("сколько круглосуточных аптек рядом с 2-й баррикадной 4", 1000, 2),
+                    ("сколько круглосуточных аптек в радиусе 5 км от меня, если я на Мильчакова 8А", 5000, 4),
+                ):
+                    count = events(await a.post(f"{path}/{chat_a}/ask", headers=auth_a, json={"question": question}))
+                    assert count[-1][0] == "final"
+                    turn = count[-1][1]["turn"]
+                    assert f"{radius} м" in turn["answer"] and f"круглосуточных аптек: {total}" in turn["answer"]
+                    assert turn["usage"] == {"input_tokens": 0, "output_tokens": 0}
                 food = await catalog.search("пельмени", mode="lexical", lat=point["lat"], lon=point["lon"], radius_m=1500)
                 assert food and all(place["distance_m"] <= 1500 for place in food)
 
@@ -246,6 +276,18 @@ async def test_real_adk_stream_context_and_tenant_isolation():
                 for number, place in enumerate(turn["places"], 1):
                     assert f"{number}. {place['name']} — {place['distance_m']} м" in turn["answer"]
                 assert [payload["places"] for kind, payload in ordered if kind == "places"][-1] == turn["places"]
+                conversational = events(await a.post(f"{path}/{chat}/ask", headers=auth_a, json={
+                    "question": "хочу хинкали, я на Большой Садовой, 69/47",
+                }))
+                assert conversational[-1][0] == "final"
+                turn = conversational[-1][1]["turn"]
+                assert "Большая Садовая улица, 69/47" in turn["answer"]
+                assert turn["places"] and all(place["distance_m"] <= 1500 for place in turn["places"])
+                assert turn["usage"] == {"input_tokens": 0, "output_tokens": 0}
+                assert [payload["tool"] for kind, payload in conversational if kind == "tool_start"] == [
+                    "geocode", "search_food",
+                ]
+                assert not await catalog.geocode("Большой Садовой", "69/998")
                 assert (await a.delete(f"{path}/{chat}", headers=auth_a)).status_code == 200
                 rolls = await catalog.search("роллы", limit=5)
                 description_match = next(row for row in rolls if row["name"] == "Силла" and row["description"])

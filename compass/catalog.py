@@ -187,6 +187,22 @@ class Catalog:
         )
         return row["total"]
 
+    async def count_nearby(
+        self, lat: float, lon: float, kind: str, radius_m: int, *, only_24_7: bool = False,
+    ) -> int:
+        require_point(lat, lon)
+        self.validate_kind(kind)
+        if not 50 <= radius_m <= 20000:
+            raise ValueError("Радиус: от 50 до 20 000 метров.")
+        row = await self.store.one(
+            f"""SELECT count(*) AS total FROM (
+                SELECT {DISTANCE} AS distance_m FROM places
+                WHERE kind=%s AND (NOT %s OR btrim(opening_hours)='24/7')
+            ) AS nearby WHERE distance_m<=%s""",
+            (lat, lat, lon, kind, only_24_7, radius_m),
+        )
+        return row["total"]
+
     async def find(self, kind: str, street: str, brand: str, limit: int) -> list[dict]:
         self.validate_kind(kind)
         return await self.store.read(

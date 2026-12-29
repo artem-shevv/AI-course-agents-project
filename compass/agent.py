@@ -17,7 +17,9 @@ from google.genai import types
 from litellm.exceptions import ServiceUnavailableError
 import tiktoken
 
-from .addresses import house_key, nearby_request, stated_address, street_parts
+from .addresses import (
+    NearbyRequest, count_nearby_request, house_key, nearby_request, stated_address, street_parts,
+)
 from .catalog import DEFAULT_FOOD_RADIUS_M, Catalog, dish_name, dish_rule
 from .config import Settings
 
@@ -218,6 +220,25 @@ async def resolve_nearby(catalog: Catalog, trace: ToolTrace, street: str, house:
     return {**places, "origin": origin, "radius_m": radius_m}
 
 
+async def count_at_address(
+    catalog: Catalog, trace: ToolTrace, request: NearbyRequest, noun: str, only_24_7: bool, radius_m: int,
+) -> str:
+    lookup = await trace.geocode(catalog, request.street, request.house)
+    if not lookup["ok"] or lookup["address_note"]:
+        return lookup.get("error") or lookup["address_note"]
+    point = lookup["result"][0]
+    result = await trace.call(
+        "count_places", lambda: catalog.count_nearby(
+            point["lat"], point["lon"], request.kind, radius_m, only_24_7=only_24_7,
+        ),
+    )
+    if not result["ok"]:
+        return result["error"]
+    address = f"{point['street']}, {point['housenumber']}"
+    category = f"круглосуточных {noun}" if only_24_7 else noun
+    return f"В радиусе {radius_m} м от адреса «{address}» в снимке найдено {category}: {result['result']}."
+
+
 def address_answer(result: dict) -> str:
     if not result["ok"]:
         return result["error"]
@@ -274,10 +295,10 @@ def food_answer(query: str, search: dict, origin: dict | None) -> str:
     return "\n".join(lines)
 
 
-def food_radius(question: str) -> int:
+def food_radius(question: str, default: int = DEFAULT_FOOD_RADIUS_M) -> int:
     radius = re.search(r"(?<![\d/])(\d{1,5}(?:[.,]\d{1,3})?)\s*(км|километр\w*|метр\w*|м)\b", question, re.I)
     if not radius:
-        return DEFAULT_FOOD_RADIUS_M
+        return default
     unit = 1000 if radius.group(2).casefold().startswith(("км", "кило")) else 1
     return round(float(radius.group(1).replace(",", ".")) * unit)
 
@@ -373,6 +394,11 @@ async def ask_agent(
     trace = ToolTrace(emit, food_requested=bool(dish_rule(question)[0]))
     usage = {"input_tokens": 0, "output_tokens": 0}
     emit("status", {"label": "Обрабатываю вопрос"})
+    count_request = count_nearby_request(question)
+    if count_request:
+        answer = await count_at_address(catalog, trace, *count_request, food_radius(question, default=1000))
+        return {"answer": answer, "places": [], "steps": trace.steps, "usage": usage}
+
     food_at_address = food_at_stated_address(question, history)
     if food_at_address:
         answer = await resolve_food_at_address(catalog, trace, *food_at_address, food_radius(question))

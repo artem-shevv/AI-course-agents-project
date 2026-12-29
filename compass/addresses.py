@@ -37,6 +37,12 @@ NEARBY_PREFIX = re.compile(
     r"мест[ао]?|заведени\w*|кафе|ресторан\w*|аптек\w*|супермаркет\w*|банки?|и)[\s,:]+)+",
     re.I,
 )
+COUNT_NEARBY = re.compile(
+    r"^\s*с?колько\s+(?P<only_24_7>круглосуточн\w*\s+)?(?P<noun>\w+)\s+"
+    r"(?:(?=рядом\s+с\b)|в\s+радиусе\s+\d{1,5}(?:[.,]\d{1,3})?\s*"
+    r"(?:км|километр\w*|метр\w*|м)\b(?:\s+от\s+меня)?[\s,]*(?:если\s+)?(?=(?:я|нахожусь)\b))",
+    re.I,
+)
 CATEGORIES = {
     "pharmacy": re.compile(r"\bаптек\w*", re.I),
     "cafe": re.compile(r"\bкафе\b", re.I),
@@ -62,6 +68,15 @@ def street_variants(key: str) -> list[str]:
         if key.endswith(suffix):
             variants.append(key[:-len(suffix)] + replacement)
             break
+    if key.endswith(("ой", "ней")):
+        # A multi-word street name may have several inflected adjectives.
+        feminine = re.sub(
+            r"(?<=[а-я])(?:ней|ой)(?= |$)",
+            lambda match: "няя" if match.group() == "ней" else "ая",
+            key,
+        )
+        if feminine not in variants:
+            variants.append(feminine)
     ordinal = re.match(r"^(\d+)(?:-й)? ", key)
     if ordinal:
         # «2 Баррикадная» and «2-й Баррикадной» may refer to «2-я Баррикадная».
@@ -99,6 +114,18 @@ def stated_address(question: str) -> tuple[str, str] | None:
     if not key or len(key.split()) > 4 or re.search(r"[^\w\s.-]", street):
         return None
     return street, house_key(house.group(1))
+
+
+def count_nearby_request(question: str) -> tuple[NearbyRequest, str, bool] | None:
+    prefix = COUNT_NEARBY.match(question)
+    if not prefix:
+        return None
+    noun = prefix.group("noun").lower()
+    kind = next((name for name, pattern in CATEGORIES.items() if pattern.fullmatch(noun)), None)
+    address = stated_address(question[prefix.end():])
+    if not address or not kind:
+        return None
+    return NearbyRequest(*address, kind), noun, bool(prefix.group("only_24_7"))
 
 
 def nearby_request(question: str) -> NearbyRequest | None:
