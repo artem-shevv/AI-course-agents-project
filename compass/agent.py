@@ -17,8 +17,8 @@ from google.genai import types
 from litellm.exceptions import ServiceUnavailableError
 import tiktoken
 
-from .addresses import house_key, nearby_request, street_parts
-from .catalog import DEFAULT_FOOD_RADIUS_M, Catalog, dish_rule
+from .addresses import house_key, nearby_request, stated_address, street_parts
+from .catalog import DEFAULT_FOOD_RADIUS_M, Catalog, dish_name, dish_rule
 from .config import Settings
 
 Emit = Callable[[str, dict], None]
@@ -252,27 +252,71 @@ def food_answer(query: str, search: dict, origin: dict | None) -> str:
         return f"По запросу «{query}»{scope} подходящих совпадений нет. Меню в снимке не проверяется."
     lines = [f"По запросу «{query}»{scope}:"]
     headings = ("Совпадения в названии или описании", "Подсказки по кухне", "Смысловые подсказки")
+    labels = ("совпадение по названию или описанию", "подсказка по кухне", "смысловая подсказка")
+    if radius is not None:
+        lines.append("От ближайшего к дальнему, по прямой.")
     previous = None
     for number, place in enumerate(search["result"], 1):
         evidence = food_evidence(place)
-        if evidence != previous:
+        if radius is None and evidence != previous:
             lines.append(f"\n{headings[evidence]}:")
             previous = evidence
         name = place["name"] or place["brand"] or "Место без названия"
         detail = f" — {place['distance_m']} м" if place.get("distance_m") is not None else ""
-        if evidence == 1 and place.get("cuisine"):
+        if radius is not None:
+            detail += f" · {labels[evidence]}"
+            if evidence == 1 and place.get("cuisine"):
+                detail += f" ({place['cuisine']})"
+        elif evidence == 1 and place.get("cuisine"):
             detail += f" · кухня: {place['cuisine']}"
         lines.append(f"{number}. {name}{detail}")
     lines.append("\nМеню в снимке нет; наличие блюда не подтверждено.")
     return "\n".join(lines)
 
 
-def make_tools(catalog: Catalog, trace: ToolTrace, previous: list[int], question: str = "") -> list:
+def food_radius(question: str) -> int:
     radius = re.search(r"(?<![\d/])(\d{1,5}(?:[.,]\d{1,3})?)\s*(км|километр\w*|метр\w*|м)\b", question, re.I)
-    requested_radius = None
-    if radius:
-        unit = 1000 if radius.group(2).casefold().startswith(("км", "кило")) else 1
-        requested_radius = round(float(radius.group(1).replace(",", ".")) * unit)
+    if not radius:
+        return DEFAULT_FOOD_RADIUS_M
+    unit = 1000 if radius.group(2).casefold().startswith(("км", "кило")) else 1
+    return round(float(radius.group(1).replace(",", ".")) * unit)
+
+
+async def run_food_search(catalog, trace, query, limit, lat, lon, radius_m, origin):
+    async def search():
+        rows = await catalog.search(query, limit, lat=lat, lon=lon, radius_m=radius_m)
+        return rows if lat is not None else sorted(rows, key=food_evidence)
+
+    result = await trace.call("search_food", search, show_places=True)
+    if result["ok"] or trace.food_search is None:
+        trace.food_search = (query, {**result, "radius_m": radius_m}, origin)
+    return result
+
+
+def food_at_stated_address(question: str, history: list[dict]) -> tuple[str, str, str] | None:
+    address = stated_address(question)
+    if address is None:
+        return None
+    query = dish_name(question)
+    if not query and history and re.search(r"\b(?:за ними|те же|то же блюдо)\b", question, re.I):
+        # An empty result still records the requested dish in the last turn.
+        query = dish_name(history[-1]["question"])
+    return (query, *address) if query else None
+
+
+async def resolve_food_at_address(catalog, trace, query, street, house, radius_m):
+    lookup = await trace.geocode(catalog, street, house)
+    if not lookup["ok"]:
+        return lookup["error"]
+    if lookup["address_note"]:
+        return lookup["address_note"]
+    origin = lookup["result"][0]
+    await run_food_search(catalog, trace, query, 5, origin["lat"], origin["lon"], radius_m, origin)
+    return food_answer(*trace.food_search)
+
+
+def make_tools(catalog: Catalog, trace: ToolTrace, previous: list[int], question: str = "") -> list:
+    requested_radius = food_radius(question)
 
     async def search_food(query: str, limit: int = 5, lat: float | None = None,
                           lon: float | None = None) -> dict:
@@ -284,19 +328,8 @@ def make_tools(catalog: Catalog, trace: ToolTrace, previous: list[int], question
         origin = next((point for point in origins if lat is not None and lon is not None
                        and abs(point["lat"] - lat) < 0.0001 and abs(point["lon"] - lon) < 0.0001), None)
 
-        # Use the same explicit radius for the catalog query and the user's summary.
-        radius_m = None
-        if lat is not None and lon is not None:
-            radius_m = requested_radius if requested_radius is not None else DEFAULT_FOOD_RADIUS_M
-
-        async def search():
-            rows = await catalog.search(query, limit, lat=lat, lon=lon, radius_m=radius_m)
-            return sorted(rows, key=food_evidence)
-
-        result = await trace.call("search_food", search, show_places=True)
-        if result["ok"] or trace.food_search is None:
-            trace.food_search = (query, {**result, "radius_m": radius_m}, origin)
-        return result
+        radius_m = requested_radius if lat is not None and lon is not None else None
+        return await run_food_search(catalog, trace, query, limit, lat, lon, radius_m, origin)
 
     async def find_places(kind: str, street: str = "", brand: str = "", limit: int = 5) -> dict:
         """Список объектов заданной категории. street и brand — подстроки; не для поиска по блюду."""
@@ -340,6 +373,12 @@ async def ask_agent(
     trace = ToolTrace(emit, food_requested=bool(dish_rule(question)[0]))
     usage = {"input_tokens": 0, "output_tokens": 0}
     emit("status", {"label": "Обрабатываю вопрос"})
+    food_at_address = food_at_stated_address(question, history)
+    if food_at_address:
+        answer = await resolve_food_at_address(catalog, trace, *food_at_address, food_radius(question))
+        return {
+            "answer": answer, "places": list(trace.places.values()), "steps": trace.steps, "usage": usage,
+        }
     direct = None if trace.food_requested else nearby_request(question)
     if direct is not None:
         result = await resolve_nearby(catalog, trace, direct.street, direct.house, direct.kind, 1000, 5)

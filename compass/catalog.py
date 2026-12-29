@@ -38,15 +38,15 @@ DEFAULT_FOOD_RADIUS_M = 1500
 TEXT_FLOOR = 0.40
 STRONG_TEXT = 0.70
 DISH_HINTS = (
-    (re.compile(r"\b(?:пельмен|пельмеш)"), ("пельмени и вареники",)),
-    (re.compile(r"\bхинкал"), ("грузинская",)),
-    (re.compile(r"\bхачапур"), ("грузинская",)),
-    (re.compile(r"\bчахохбил"), ("грузинская",)),
-    (re.compile(r"\bролл"), ("суши", "японская")),
-    (re.compile(r"\bсуши"), ("суши", "японская")),
-    (re.compile(r"\bсашими"), ("суши", "японская")),
-    (re.compile(r"\b(?:шаурм|шаверм)"), ("кебаб и шашлык",)),
-    (re.compile(r"\b(?:донер|денер)"), ("кебаб и шашлык",)),
+    (re.compile(r"\b(?:пельмен|пельмеш)"), "пельмени", ("пельмени и вареники",)),
+    (re.compile(r"\bхинкал"), "хинкали", ("грузинская",)),
+    (re.compile(r"\bхачапур"), "хачапури", ("грузинская",)),
+    (re.compile(r"\bчахохбил"), "чахохбили", ("грузинская",)),
+    (re.compile(r"\bролл"), "роллы", ("суши", "японская")),
+    (re.compile(r"\bсуши"), "суши", ("суши", "японская")),
+    (re.compile(r"\bсашими"), "сашими", ("суши", "японская")),
+    (re.compile(r"\b(?:шаурм|шаверм|шарм[ауые]\b)"), "шаурма", ("кебаб и шашлык",)),
+    (re.compile(r"\b(?:донер|денер)"), "донер", ("кебаб и шашлык",)),
 )
 
 
@@ -56,8 +56,13 @@ def fold(value: str) -> str:
 
 def dish_rule(query: str) -> tuple[tuple[re.Pattern[str], ...], tuple[str, ...]]:
     text = fold(query)
-    rules = [(pattern, hints) for pattern, hints in DISH_HINTS if pattern.search(text)]
+    rules = [(pattern, hints) for pattern, _, hints in DISH_HINTS if pattern.search(text)]
     return tuple(pattern for pattern, _ in rules), tuple(dict.fromkeys(tag for _, hints in rules for tag in hints))
+
+
+def dish_name(query: str) -> str:
+    text = fold(query)
+    return " и ".join(name for pattern, name, _ in DISH_HINTS if pattern.search(text))
 
 
 def snapshot(raw: bytes) -> list[dict]:
@@ -203,6 +208,8 @@ class Catalog:
             ORDER BY street_key=%s DESC, priority DESC, osm_type, osm_id LIMIT 60""",
             (street_variants(key), number, street_type, street_type, key),
         )
+        if not rows and re.fullmatch(r"\d+[а-яa-z]?/\d+[а-яa-z]?", number):
+            rows = await self.corner_address(key, street_type, number)
         exact = [row for row in rows if row["street_key"] == key] or rows
         points = []
         for row in exact:
@@ -213,6 +220,22 @@ class Catalog:
             if len(points) == 3:
                 break
         return points
+
+    async def corner_address(self, key: str, street_type: str, number: str) -> list[dict]:
+        """Accept a reversed corner number only when both map records coincide."""
+        main, cross = number.split("/")
+        return await self.store.read(
+            """SELECT a.street, %s::text AS housenumber, a.street_key, a.lat, a.lon, a.osm_type, a.osm_id
+            FROM addresses a WHERE a.street_key=ANY(%s) AND a.house_key=%s
+                AND (%s='' OR a.street_type=%s)
+                AND EXISTS (
+                    SELECT 1 FROM addresses b WHERE b.house_key=%s
+                        AND b.street_key<>a.street_key
+                        AND power((a.lat-b.lat)*111200, 2) + power((a.lon-b.lon)*75500, 2) <= 144
+                )
+            ORDER BY a.street_key=%s DESC, a.priority DESC, a.osm_type, a.osm_id LIMIT 60""",
+            (number, street_variants(key), main, street_type, street_type, f"{cross}/{main}", key),
+        )
 
     async def nearby(self, lat: float, lon: float, kind: str = "food", radius_m: int = 1000, limit: int = 5) -> list[dict]:
         require_point(lat, lon)
@@ -355,7 +378,11 @@ class Catalog:
             pool = lexical + tagged + semantic
             ranked = sorted({row["id"]: row for row in pool}.values(), key=ordering)
         results = []
-        for row in ranked[:max(1, min(8, limit))]:
+        shortlisted = ranked[:max(1, min(8, limit))]
+        # Select by evidence, then number the selected places from the origin.
+        if lat is not None:
+            shortlisted.sort(key=lambda row: (row["distance_m"], row["id"]))
+        for row in shortlisted:
             matches = []
             if mode != "semantic":
                 for field in ("name", "description", "cuisine"):

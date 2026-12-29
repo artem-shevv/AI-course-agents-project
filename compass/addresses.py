@@ -22,7 +22,12 @@ STREET_TYPES = {
     "наб": "набережная", "набережная": "набережная", "набережной": "набережная",
 }
 STREET_WORD = re.compile(r"[а-яa-z0-9]+(?:-[а-яa-z0-9]+)*")
-HOUSE = re.compile(r"(?:\s+|,\s*)(?:(?:д(?:ом)?\.?)\s*)?(\d+[а-яa-z]?(?:\s*[/\-]\s*\d+[а-яa-z]?|\s*(?:к(?:орпус)?\.?|стр(?:оение)?\.?)\s*\d+[а-яa-z]?)?)$", re.I)
+HOUSE = re.compile(
+    r"(?:\s+|,\s*)(?:(?:д(?:ом)?\.?)\s*)?"
+    r"(\d+[а-яa-z]?(?:\s*[/\-]\s*\d+[а-яa-z]?|[\s,]*(?:к(?:орп(?:ус)?)?\.?|с(?:тр(?:оение)?)?\.?)\s*\d+[а-яa-z]?)?)$",
+    re.I,
+)
+LOCATION = re.compile(r"\b(?:я\s+(?:сейчас\s+)?(?:на|у|в)|нахожусь\s+(?:на|у|в)|рядом\s+с|возле|около)\s+", re.I)
 NEARBY_PREFIX = re.compile(
     r"^(?:(?:найди(?:те)?|покажи(?:те)?|подскажи(?:те)?|где|как(?:ие|ая|ой|ое|ую)|что|есть|"
     r"находится|находятся|ближайш\w*|рядом|возле|около|по|адрес(?:у|ом)?|с|к|у|от|на|в|"
@@ -34,7 +39,7 @@ CATEGORIES = {
     "cafe": re.compile(r"\bкафе\b", re.I),
     "restaurant": re.compile(r"\bресторан\w*", re.I),
     "supermarket": re.compile(r"\bсупермаркет\w*", re.I),
-    "bank": re.compile(r"\bбанки?\b", re.I),
+    "bank": re.compile(r"\bбанк?\b", re.I),
 }
 
 
@@ -50,19 +55,22 @@ def street_parts(value: str) -> tuple[str, str]:
 def street_variants(key: str) -> list[str]:
     variants = [key]
     for suffix, replacement in (("ского", "ский"), ("скому", "ский"), ("ском", "ский"),
-                                ("ским", "ский"), ("ской", "ская")):
+                                ("ским", "ский"), ("ской", "ская"), ("ной", "ная")):
         if key.endswith(suffix):
             variants.append(key[:-len(suffix)] + replacement)
             break
+    if re.match(r"^\d+ ", key):
+        # In colloquial addresses «2 Баррикадная» omits the ordinal suffix.
+        variants.extend([re.sub(r"^(\d+) ", r"\1-я ", entry) for entry in list(variants)])
     return variants
 
 
 def house_key(value: str) -> str:
     value = value.strip().casefold().replace("–", "-")
     value = re.sub(r"^(?:дом\s+|д\.\s*|д\s+)", "", value)
-    value = re.sub(r"\s+", "", value)
+    value = re.sub(r"[\s,]+", "", value)
     value = re.sub(r"корп(?:ус)?\.?|к\.", "к", value)
-    return re.sub(r"строение|стр\.", "стр", value)
+    return re.sub(r"(?<=\d)с(?:тр(?:оение)?)?\.?(?=\d)", "с", value)
 
 
 @dataclass(frozen=True)
@@ -70,6 +78,23 @@ class NearbyRequest:
     street: str
     house: str
     kind: str
+
+
+def stated_address(question: str) -> tuple[str, str] | None:
+    """Read an explicit location at the end of a conversational food request."""
+    tail = question.strip().rstrip(".?!")
+    markers = list(LOCATION.finditer(tail))
+    if not markers:
+        return None
+    address = tail[markers[-1].end():].strip(" ,")
+    house = HOUSE.search(address)
+    if not house:
+        return None
+    street = address[:house.start()].strip(" ,")
+    key, _ = street_parts(street)
+    if not key or len(key.split()) > 4 or re.search(r"[^\w\s.-]", street):
+        return None
+    return street, house_key(house.group(1))
 
 
 def nearby_request(question: str) -> NearbyRequest | None:
@@ -125,7 +150,7 @@ def address_rows(raw: bytes, course_raw: bytes) -> list[tuple]:
 
 async def index_addresses(store: Store) -> int:
     raw, course_raw = await asyncio.to_thread(lambda: (SOURCE.read_bytes(), COURSE_SOURCE.read_bytes()))
-    fingerprint = sha256(b"v2:" + raw + course_raw).hexdigest()
+    fingerprint = sha256(b"v3:" + raw + course_raw).hexdigest()
     async with store.pool.connection() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(512842)")

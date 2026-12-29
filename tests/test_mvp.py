@@ -9,7 +9,7 @@ import httpx
 import pytest
 from litestar.testing import AsyncTestClient
 
-from compass.addresses import house_key, nearby_request
+from compass.addresses import house_key, nearby_request, stated_address
 from compass.agent import ModelUnavailable, ToolTrace, food_answer, make_tools, model_for
 from compass.api import create_app
 from compass.catalog import SOURCE, snapshot
@@ -32,6 +32,14 @@ def test_plain_nearby_query_preserves_the_full_housenumber():
     assert nearby_request("Пельмени рядом с Ворошиловским проспектом, 82/4") is None
     assert house_key("82 корп. 4") == "82к4"
     assert house_key("82 / 4") != house_key("82 корп. 4")
+
+
+def test_explicit_food_location_preserves_building_and_corner_number():
+    assert stated_address("чу пельмешек покушать, я на 2 баррикадной дом 4 строение 3") == ("2 баррикадной", "4с3")
+    assert stated_address("приехал в центр за ними, теперь я на Ворошиловском проспекте, 16/71") == (
+        "Ворошиловском проспекте", "16/71",
+    )
+    assert house_key("4 стр. 3") == house_key("4 с3") != house_key("4")
 
 
 def test_settings_accept_course_env_without_shadowing_it_with_empty_values(monkeypatch):
@@ -69,8 +77,8 @@ async def test_food_results_exclude_generic_nearby_places(question, expected_rad
 
     point = {"street": "Социалистическая улица", "housenumber": "151", "lat": 47.22, "lon": 39.73}
     places = [
-        {"id": 2, "name": "Пельменная", "distance_m": 1280, "matches": ["name"]},
         {"id": 3, "name": "Вареничная", "distance_m": 1140, "matches": ["cuisine"], "cuisine": "пельмени и вареники"},
+        {"id": 2, "name": "Пельменная", "distance_m": 1280, "matches": ["name"]},
     ]
     catalog = AsyncMock()
     catalog.geocode.return_value = [point]
@@ -87,7 +95,8 @@ async def test_food_results_exclude_generic_nearby_places(question, expected_rad
     assert [event["places"] for kind, event in emitted if kind == "places"] == [places]
     text = food_answer(*trace.food_search)
     assert f"в радиусе {expected_radius} м" in text
-    assert text.index("Пельменная") < text.index("Подсказки по кухне") < text.index("Вареничная")
+    assert "1. Вареничная — 1140 м · подсказка по кухне" in text
+    assert "2. Пельменная — 1280 м · совпадение по названию или описанию" in text
     assert "наличие блюда не подтверждено" in text
 
 
@@ -179,11 +188,51 @@ async def test_real_adk_stream_context_and_tenant_isolation():
                 food = await catalog.search("пельмени", mode="lexical", lat=point["lat"], lon=point["lon"], radius_m=1500)
                 assert food and all(place["distance_m"] <= 1500 for place in food)
 
+                chat = (await a.post(path, headers=auth_a)).json()["id"]
+                request_path = f"{path}/{chat}/ask"
+                outskirts = events(await a.post(request_path, headers=auth_a, json={
+                    "question": "чу пельмешек покушать, я на 2 баррикадной дом 4 строение 3",
+                }))
+                assert outskirts[-1][0] == "final"
+                first_turn = outskirts[-1][1]["turn"]
+                assert "2-я Баррикадная улица, 4 с3" in first_turn["answer"]
+                assert "подходящих совпадений нет" in first_turn["answer"]
+                assert first_turn["usage"]["input_tokens"] == 0
+
+                center = events(await a.post(request_path, headers=auth_a, json={
+                    "question": "приехал в центр за ними, теперь я на Ворошиловском проспекте, 16/71",
+                }))
+                assert center[-1][0] == "final"
+                current_turn = center[-1][1]["turn"]
+                assert "пельмени" in current_turn["answer"] and "Ворошиловский проспект, 16/71" in current_turn["answer"]
+                assert "Баррикадная" not in current_turn["answer"]
+                assert current_turn["places"] and all(row["distance_m"] <= 1500 for row in current_turn["places"])
+                assert current_turn["usage"] == {"input_tokens": 0, "output_tokens": 0}
+                assert [payload["tool"] for kind, payload in center if kind == "tool_start"] == [
+                    "geocode", "search_food",
+                ]
+                assert not await catalog.geocode("Ворошиловский проспект", "16/998")
+                assert (await a.delete(f"{path}/{chat}", headers=auth_a)).status_code == 200
+
                 screenshot_origin, = await catalog.geocode("улица Текучёва", "145")
                 shawarma = await catalog.search("шаурма", lat=screenshot_origin["lat"], lon=screenshot_origin["lon"], limit=8)
                 assert shawarma[0]["name"] == "Шаурма Маркет"
                 assert {"name", "cuisine"} <= set(shawarma[0]["matches"])
                 assert not any("Булкинъ" in (row["name"] or "") for row in shawarma)
+
+                chat = (await a.post(path, headers=auth_a)).json()["id"]
+                ordered = events(await a.post(f"{path}/{chat}/ask", headers=auth_a, json={
+                    "question": "айди шарму, я на Большая Садовая улица, 69/47",
+                }))
+                assert ordered[-1][0] == "final"
+                turn = ordered[-1][1]["turn"]
+                distances = [place["distance_m"] for place in turn["places"]]
+                assert len(distances) >= 2 and distances == sorted(distances) and distances[-1] <= 1500
+                assert turn["usage"] == {"input_tokens": 0, "output_tokens": 0}
+                for number, place in enumerate(turn["places"], 1):
+                    assert f"{number}. {place['name']} — {place['distance_m']} м" in turn["answer"]
+                assert [payload["places"] for kind, payload in ordered if kind == "places"][-1] == turn["places"]
+                assert (await a.delete(f"{path}/{chat}", headers=auth_a)).status_code == 200
                 rolls = await catalog.search("роллы", limit=5)
                 description_match = next(row for row in rolls if row["name"] == "Силла" and row["description"])
                 assert description_match["matches"][0] == "description"
