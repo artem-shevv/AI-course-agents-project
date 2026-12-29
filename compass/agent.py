@@ -25,6 +25,8 @@ from .config import Settings
 
 Emit = Callable[[str, dict], None]
 LOG = logging.getLogger(__name__)
+PHARMACY_SUPPLY = re.compile(r"\bбахил(?:ы|а|у|е|ой|ам|ами|ах)?\b", re.I)
+COORDINATES = re.compile(r"(?<![\d.])([+-]?\d{1,2}\.\d+)\s*,\s*([+-]?\d{1,3}\.\d+)\s*[.?!]?$")
 TOOLS = {
     "search_food": "Ищу заведения по названию и смыслу",
     "find_places": "Ищу объекты на карте",
@@ -39,6 +41,7 @@ INSTRUCTIONS = """
 текстом без Markdown. Для фактов о местах вызывай инструменты, не придумывай названия и адреса.
 Для блюда, описания кухни, примерного или забытого названия заведения обязательно используй
 search_food: передай содержательную фразу без 'найди' и без адреса, сохрани название блюда.
+Бахилы — не еда: предложи поиск аптек, не обещай наличие товара и не используй search_food.
 Не используй find_places для поиска названия ресторана. Меню в снимке нет. Опираться можно
 на matches: название/бренд и описание — текстовые совпадения, кухня и вектор — только подсказки.
 Различай их в ответе, не обещай наличие блюда. Если результатов нет, предложи уточнить запрос.
@@ -213,11 +216,32 @@ async def resolve_nearby(catalog: Catalog, trace: ToolTrace, street: str, house:
     if lookup["address_note"]:
         return {"ok": False, "error": lookup["address_note"]}
     origin = lookup["result"][0]
+    places = await resolve_nearby_point(catalog, trace, origin["lat"], origin["lon"], kind, radius_m, limit)
+    return {**places, "origin": origin}
+
+
+async def resolve_nearby_point(
+    catalog: Catalog, trace: ToolTrace, lat: float, lon: float, kind: str, radius_m: int, limit: int,
+) -> dict:
     places = await trace.call(
-        "nearby_places", lambda: catalog.nearby(origin["lat"], origin["lon"], kind, radius_m, limit),
-        show_places=True,
+        "nearby_places", lambda: catalog.nearby(lat, lon, kind, radius_m, limit), show_places=True,
     )
-    return {**places, "origin": origin, "radius_m": radius_m}
+    return {**places, "origin": None, "radius_m": radius_m}
+
+
+async def pharmacy_supply_answer(catalog: Catalog, trace: ToolTrace, question: str) -> str:
+    radius_m = food_radius(question, default=1000)
+    if coordinates := COORDINATES.search(question.strip()):
+        lat, lon = map(float, coordinates.groups())
+        result = await resolve_nearby_point(catalog, trace, lat, lon, "pharmacy", radius_m, 5)
+    elif address := stated_address(question):
+        result = await resolve_nearby(catalog, trace, *address, "pharmacy", radius_m, 5)
+    else:
+        return "Укажите адрес или координаты, и я покажу ближайшие аптеки. Наличие бахил в снимке не проверяется."
+    answer = address_answer(result, label="аптеки")
+    if result["ok"] and result["result"]:
+        answer += "\nНаличие бахил в этих аптеках не подтверждено: в снимке нет данных об ассортименте."
+    return answer
 
 
 async def count_at_address(
@@ -239,19 +263,21 @@ async def count_at_address(
     return f"В радиусе {radius_m} м от адреса «{address}» в снимке найдено {category}: {result['result']}."
 
 
-def address_answer(result: dict) -> str:
+def address_answer(result: dict, *, label: str = "места") -> str:
     if not result["ok"]:
         return result["error"]
     origin = result["origin"]
-    address = f"{origin['street']}, {origin['housenumber']}"
+    address = f"{origin['street']}, {origin['housenumber']}" if origin else None
     places = result["result"]
     if not places:
-        return f"Адрес «{address}» найден, но в радиусе {result['radius_m']} м подходящих мест в снимке нет."
+        prefix = f"Адрес «{address}» найден, но в" if address else "В"
+        return f"{prefix} радиусе {result['radius_m']} м подходящих мест в снимке нет."
     lines = []
     for index, place in enumerate(places, 1):
         name = place["name"] or place["brand"] or "Место без названия"
         lines.append(f"{index}. {name} — {place['distance_m']} м")
-    return f"Ближайшие места к адресу «{address}»:\n" + "\n".join(lines) + "\nРасстояния по прямой."
+    reference = f"к адресу «{address}»" if address else "к указанным координатам"
+    return f"Ближайшие {label} {reference}:\n" + "\n".join(lines) + "\nРасстояния по прямой."
 
 
 def food_evidence(place: dict) -> int:
@@ -341,7 +367,9 @@ def make_tools(catalog: Catalog, trace: ToolTrace, previous: list[int], question
 
     async def search_food(query: str, limit: int = 5, lat: float | None = None,
                           lon: float | None = None) -> dict:
-        """Поиск по блюду, кухне или названию. При адресе используй lat/lon; радиус берётся из сообщения."""
+        """Поиск заведений питания по блюду, кухне или названию. Не для аптечных товаров."""
+        if PHARMACY_SUPPLY.search(query) and not dish_rule(query)[0]:
+            return {"ok": False, "error": "Для бахил ищи аптеки, а не заведения питания."}
         origins = [entry["result"][0] for entry in trace.addresses.values()
                    if entry["ok"] and not entry["address_note"]]
         if len(origins) == 1 and lat is None and lon is None:
@@ -398,6 +426,10 @@ async def ask_agent(
     if count_request:
         answer = await count_at_address(catalog, trace, *count_request, food_radius(question, default=1000))
         return {"answer": answer, "places": [], "steps": trace.steps, "usage": usage}
+
+    if PHARMACY_SUPPLY.search(question) and not trace.food_requested:
+        answer = await pharmacy_supply_answer(catalog, trace, question)
+        return {"answer": answer, "places": list(trace.places.values()), "steps": trace.steps, "usage": usage}
 
     food_at_address = food_at_stated_address(question, history)
     if food_at_address:

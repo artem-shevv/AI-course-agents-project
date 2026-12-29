@@ -195,6 +195,15 @@ async def test_real_adk_stream_context_and_tenant_isolation():
                 assert nearby_turn["usage"] == {"input_tokens": 0, "output_tokens": 0}
                 distances = [place["distance_m"] for place in nearby_turn["places"]]
                 assert len(distances) == 5 and distances == sorted(distances) and distances[-1] <= 1000
+                supplies = events(await a.post(f"{path}/{chat_a}/ask", headers=auth_a, json={
+                    "question": "нужны бахилы, я на 47.218578, 39.633486",
+                }))
+                assert supplies[-1][0] == "final"
+                turn = supplies[-1][1]["turn"]
+                assert turn["places"] and all(place["kind"] == "pharmacy" for place in turn["places"])
+                assert "Наличие бахил в этих аптеках не подтверждено" in turn["answer"]
+                assert turn["usage"] == {"input_tokens": 0, "output_tokens": 0}
+                assert [payload["tool"] for kind, payload in supplies if kind == "tool_start"] == ["nearby_places"]
                 catalog = admin.app.state.catalog
                 point, = await catalog.geocode("Ворошиловский проспект", "82/4")
                 pharmacy, = await catalog.nearest(point["lat"], point["lon"], "pharmacy")
